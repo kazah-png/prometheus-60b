@@ -45,4 +45,5 @@ jobs:
         run: python scripts/verify_60b_math.py
 
       - name: pytest
-        run: python -m pytest tests -q -rs
+        # pyproject.toml already adds -q; -rs lists skipped tests (CUDA on GPU-less runners)
+        run: python -m pytest tests -rs

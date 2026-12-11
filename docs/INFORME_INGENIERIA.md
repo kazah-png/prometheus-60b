@@ -108,7 +108,7 @@ comprobaciones de C++ y 31 tests de Rust, todos en verde.
 | C++ `prometheus-tests` | 187 comprobaciones, 0 fallos (con GPU) |
 | CTest | 3/3 |
 | Rust: fmt, clippy `-D warnings`, test | limpio; 27 + 4 tests |
-| Linux (compilación cruzada con zig/clang) | C++ compila y enlaza para x86_64 y compila para aarch64 (NEON); Rust `check`/`clippy` limpios para x86_64-linux. **No ejecutado**: WSL no arranca porque la virtualización está desactivada en el firmware |
+| GitHub Actions (Ubuntu + Windows) | todo en verde. C++ con GCC, Clang y MSVC más CTest, y compilación cruzada para aarch64 (NEON). pytest: 182 pasados y 1 saltado (CUDA; los runners no tienen GPU) en ambos sistemas. Rust: fmt, clippy y 27 + 4 tests en ambos |
 
 Equivalencia distribuida: procesos gloo reales en CPU, comparados con una
 referencia de un solo proceso.

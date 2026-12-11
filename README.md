@@ -298,7 +298,7 @@ RTX 4060 8 GB, 32 GB RAM).
 | C++ unit tests (`prometheus-tests`) | 187 checks, 0 failures (GPU tests included) |
 | CTest | 3 / 3 |
 | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` | clean; 27 unit + 4 integration tests |
-| Linux build check | all C++ sources compile and link with clang (zig c++) for x86_64-linux-gnu, and compile for aarch64-linux-gnu (NEON); Rust `cargo check`/`clippy` for x86_64-unknown-linux-gnu. **Not executed on Linux**: WSL is unavailable on the dev host |
+| GitHub Actions (Ubuntu + Windows runners) | all green. `ci-cpp`: GCC, Clang and MSVC builds with CTest, plus an aarch64 (NEON) cross-compile. `ci-python`: 182 passed and 1 skipped (the CUDA test; runners have no GPU) on both OSes. `ci-rust`: fmt, clippy and 27 + 4 tests on both OSes |
 
 Selected measurements. Each one is reproducible with the referenced test or
 command.
@@ -330,8 +330,9 @@ Not done, and not claimed:
   wheel on the Windows dev host. Its PyTorch fallback is tested.
 - The C++ runtime runs attention and the shared experts on the CPU. The GPU
   holds only the routed-expert cache.
-- On Linux the C++ code is compiled and linked but has not been executed
-  locally.
+- The aarch64/NEON kernels are cross-compiled in CI but not executed. CI
+  runners have no GPU, so the CUDA path is tested only on the dev host's
+  RTX 4060.
 
 Next steps, in priority order:
 
