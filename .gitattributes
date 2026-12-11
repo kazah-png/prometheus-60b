@@ -1,0 +1,12 @@
+# Normalise line endings: LF in the repository and in every checkout, so
+# Windows and Linux CI runners (and cargo fmt --check) see identical files.
+* text=auto eol=lf
+
+# Windows-only scripts keep CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary artefacts (never committed, but declared in case they are).
+*.gguf binary
+*.png  binary
+*.jpg  binary

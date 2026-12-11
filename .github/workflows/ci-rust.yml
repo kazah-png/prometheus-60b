@@ -1,0 +1,52 @@
+name: ci-rust
+
+on:
+  push:
+    branches: [main]
+    paths: ["agent_rust/**", ".github/workflows/ci-rust.yml"]
+  pull_request:
+    paths: ["agent_rust/**", ".github/workflows/ci-rust.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: agent_rust
+
+jobs:
+  test:
+    name: cargo (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable + rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agent_rust
+
+      - name: fmt
+        run: cargo fmt --check
+
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      # Includes the integration episode that edits a temp crate and runs
+      # `cargo test` inside the sandbox, so the runner needs cargo on PATH.
+      - name: test
+        run: cargo test
+
+      - name: release build
+        run: cargo build --release

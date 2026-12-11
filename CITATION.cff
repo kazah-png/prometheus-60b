@@ -1,0 +1,34 @@
+cff-version: 1.2.0
+message: >-
+  If you use PROMETHEUS-60B (architecture, parameter accounting, training or
+  runtime code), please cite it using the metadata below.
+title: "PROMETHEUS-60B: Sparse Mixture-of-Experts Agentic Coding & Reasoning Engine"
+abstract: >-
+  A full-stack sparse MoE systems repository: an exactly-accounted 60.47B total /
+  3.51B active parameter architecture (48 layers, 312 fine-grained routed experts,
+  top-4 routing, 2 shared experts, GQA, YaRN RoPE to 262,144 tokens) implemented
+  in PyTorch; an FSDP2 x expert-parallel pre-training loop with a Muon/AdamW
+  hybrid optimizer and auxiliary-loss-free load balancing; GRPO post-training with
+  verifiable rewards from compilers, test suites and proof checkers; a C++20
+  GGUF runtime with Q8_0/Q4_0 SIMD kernels, a quantized KV cache and tiered
+  VRAM/RAM expert offloading; and a sandboxed Rust agent orchestrator. No trained
+  60B weights are distributed.
+type: software
+authors:
+  - alias: "kazah-png"
+repository-code: "https://github.com/kazah-png/prometheus-60b"
+url: "https://github.com/kazah-png/prometheus-60b"
+version: 0.1.0
+date-released: "2026-12-11"
+license: Apache-2.0
+keywords:
+  - mixture-of-experts
+  - large language models
+  - expert parallelism
+  - FSDP2
+  - GRPO
+  - reinforcement learning with verifiable rewards
+  - GGUF
+  - quantization
+  - CUDA
+  - agents

@@ -1,0 +1,166 @@
+# Informe de ingeniería: PROMETHEUS-60B v0.1.0
+
+Fecha: 2026-12-11. Máquina de desarrollo: Windows 11, Intel i5-12400F (6C/12T,
+AVX2/FMA/F16C, sin AVX-512), 32 GB de RAM, NVIDIA RTX 4060 de 8 GB (sm_89,
+driver 610.88). Herramientas: Python 3.11, PyTorch 2.15 (CPU), MSVC 19.44,
+CMake 4.5, Rust 1.98.
+
+Etiquetas que se usan en todo el informe:
+
+- **Medido**: salido de un comando o test de este repositorio en esa máquina.
+- **Derivado**: aritmética sobre recuentos exactos y anchos de banda medidos.
+
+No hay pesos del modelo de 60B entrenados. Por eso ninguna cifra del 60B es
+una medición.
+
+## 1. Resumen ejecutivo
+
+El repositorio implementa de punta a punta:
+
+- La arquitectura MoE dispersa de 60.465.563.664 parámetros totales y
+  3.510.061.072 activos por token. El recuento se verifica de tres formas
+  independientes.
+- Un bucle de preentrenamiento con FSDP2 × paralelismo de expertos que funciona
+  de verdad.
+- Post-entrenamiento GRPO con recompensas verificables.
+- Un runtime GGUF en C++20 con caché LRU de expertos en VRAM.
+- Un orquestador agéntico en Rust con sandbox.
+
+Toda la funcionalidad está probada a escala pequeña: 183 tests de Python, 187
+comprobaciones de C++ y 31 tests de Rust, todos en verde.
+
+## 2. Decisiones de diseño relevantes
+
+1. **Corrección de la arquitectura.** Las dimensiones literales del encargo
+   (64 expertos × 2.048) dan 80,03B totales y 9,32B activos, no 60B y 3,5B.
+   - Mantuve todas las demás dimensiones y cambié solo la granularidad de los
+     expertos: 312 × 320. El total escala con E·m y los activos con k·m, así
+     que ese es el único parámetro que mueve los dos por separado.
+   - La especificación literal se conserva como `SPEC_LITERAL`, con un test
+     que fija su recuento.
+2. **Balanceo sin pérdida auxiliar con error relativo.** La regla
+   proporcional pasó a ser `γ·(E·carga − 1)`. Antes era `γ·(carga − 1/E)`, cuyo
+   paso se encogía con 1/E y con E=12 y γ=1e-3 no hacía casi nada. Así γ queda
+   en la misma escala que la regla de signo de DeepSeek-V3.
+3. **CUDA sin toolchain.** El backend carga el driver y NVRTC en tiempo de
+   ejecución y compila los kernels JIT. No hace falta nvcc para compilar, y si
+   no hay GPU informa de que no está disponible.
+4. **Disposición distribuida estilo torchtitan.** Malla `[dp_shard, ep]`:
+   - expertos repartidos por EP y fragmentados con FSDP2 sobre `dp_shard`;
+   - el resto, fragmentado sobre todo el mundo;
+   - embedding y LM head como unidades FSDP propias.
+
+## 3. Trabajo de esta sesión
+
+### 3.1 Funcionalidad nueva
+
+- **Bucle de preentrenamiento** (`prometheus/training/pretrain.py`):
+  - batching determinista por rank, enmascarado de objetivos entre documentos
+    y acumulación de gradiente;
+  - bf16 (autocast en una GPU, `MixedPrecisionPolicy` en FSDP2) y
+    checkpointing selectivo por capa;
+  - recorte de la norma global, Muon/AdamW con warmup + coseno, y
+    actualización sincronizada del sesgo del router;
+  - métricas en JSONL y checkpoints por rank con reanudación bit a bit.
+- **Paralelismo de expertos real**
+  (`expert_parallel_forward` y `parallelize_model`):
+  - all-to-all diferenciable, sin descarte de tokens;
+  - corrección 1/ep de los gradientes de expertos y norma global consciente
+    de EP;
+  - Muon correcto con DTensor (Newton–Schulz sobre la matriz completa para
+    shards 2-D y local para pilas de expertos).
+- **Checkpointing selectivo por capa** en el modelo. Antes era todo o nada.
+- **Modelo de memoria por rank** coherente con la disposición ejecutada.
+  Incluye pico de all-gather, gradientes y logits.
+- **Métrica `zero_variance_groups`** en GRPO.
+
+### 3.2 Errores reales encontrados y corregidos (todos con test de regresión)
+
+| error | efecto | corrección |
+|---|---|---|
+| `HybridMuonAdamW` guardaba `grad_clip` pero nunca recortaba | sin protección ante picos de gradiente | recorte de la norma global en `step()` (DTensor + EP) |
+| fila de atención de padding con todo `-inf` | softmax daba NaN y `0·NaN` contaminaba todos los gradientes (NaN en el paso 2 del bucle EP) | cada consulta de padding se atiende a sí misma |
+| padding de GRPO por grupo y no por lote | `torch.stack` fallaba si dos prompts tenían completions de distinta longitud | padding global |
+| regla proporcional del sesgo escalada con 1/E | balanceo casi inoperante | error relativo al objetivo |
+| `estimate_rank_memory` modelaba una disposición antigua | sobreestimaba los pesos por rank ×4 e ignoraba gradientes y logits | reescrito según `parallelize_model` |
+| llamada directa a `experts._forward_bucketed` en EP | se saltaba el hook de FSDP2 y mezclaba DTensor con Tensor | llamada al módulo |
+| campo privado sin usar en `engine.hpp` | warning en clang | accesor público documentado |
+
+### 3.3 Rendimiento
+
+- **Kernel GEMV Q4_0/Q8_0 en GPU.** Cada lane procesaba un bloque entero
+  (stride de 18/34 bytes, lecturas sin coalescer). Ahora 4 lanes cooperan por
+  bloque y `x` se lee con `float4`. Resultado: **31,6 → 228–235 GB/s** en la
+  RTX 4060, ≈85 % del pico teórico (medido, 3 repeticiones). El error frente a
+  la CPU es 2,7e-7.
+- **Caída de tok/s en la CPU** (240 → 133) investigada. Con 1 hilo el
+  resultado es igual que antes, y con varios hilos la misma configuración
+  varía 77–176 tok/s. La causa es carga externa (~68 % de CPU en segundo
+  plano), no una regresión: el pool de hilos se revisó y es correcto. Con menos
+  carga se midieron 204–209 tok/s.
+
+## 4. Verificación final (medida)
+
+| suite | resultado |
+|---|---|
+| `scripts/verify_60b_math.py` | PASS |
+| `pytest tests` | 183 passed (incluye CUDA y multiproceso) |
+| C++ `prometheus-tests` | 187 comprobaciones, 0 fallos (con GPU) |
+| CTest | 3/3 |
+| Rust: fmt, clippy `-D warnings`, test | limpio; 27 + 4 tests |
+| Linux (compilación cruzada con zig/clang) | C++ compila y enlaza para x86_64 y compila para aarch64 (NEON); Rust `check`/`clippy` limpios para x86_64-linux. **No ejecutado**: WSL no arranca porque la virtualización está desactivada en el firmware |
+
+Equivalencia distribuida: procesos gloo reales en CPU, comparados con una
+referencia de un solo proceso.
+
+| malla | Δ pérdida | Δ gradientes (rel.) | Δ parámetros tras Muon+AdamW (rel.) |
+|---|---:|---:|---:|
+| dp 2 × ep 1 | 0 | 0 | 1,5e-6 |
+| dp 1 × ep 2 | 0 | 5,3e-7 | 1,6e-5 |
+| dp 2 × ep 2 | 4,8e-7 | 5,5e-7 | 4,8e-5 |
+
+Aprendizaje (medido, CPU):
+
+- **Modelo tiny**: pérdida 6,26 → 0,47 en 60 pasos.
+- **Bucle distribuido** (EP=2, bf16 FSDP2, y 2×2 con checkpointing): 6,25 →
+  3,1–3,7 en 12 pasos, con todos los ranks de acuerdo.
+- **Balanceo a los 150 pasos**: desviación de carga 0,112 sin balanceo, 0,051
+  con γ=1e-3 y 0,029 con γ=1e-2, sin cambio en la pérdida.
+- **GRPO** en una tarea verificable de juguete: recompensa media 0,03 → 0,99.
+
+## 5. Conclusiones para el dimensionado (derivado)
+
+- **Entrenamiento.** Un único nodo de 8×H100 no basta para entrenar todos los
+  parámetros del 60B con esta disposición: hacen falta ≈121 GiB por GPU con
+  secuencia de 8.192. Con 32 GPU son ≈57 GiB y con 64 GPU ≈46 GiB.
+- **Contexto de 32k o más en entrenamiento.** Requiere paralelismo de contexto
+  y entropía cruzada por bloques. Ninguno está implementado.
+- **Inferencia local.**
+  - Una RTX 4060 con 64 GB de RAM puede alojar el modelo en Q4_0. El techo
+    teórico del diseño objetivo es ≈36 tok/s a 4k y ≈24 tok/s a 32k.
+  - Con 32 GB de RAM, los 29,6 GiB de expertos no caben junto al sistema y
+    habrá paginación desde el SSD.
+
+## 6. Limitaciones reconocidas
+
+- Sin pesos entrenados del 60B, sin benchmarks y sin mediciones de 60B.
+- FSDP2/EP verificado solo con gloo en CPU (≤4 procesos). No se ha probado
+  NCCL ni varios nodos.
+- PP, TP y paralelismo de contexto están planificados pero no se ejecutan.
+- El kernel Triton no se ha ejecutado (no hay wheel para Windows); su fallback
+  en PyTorch está probado.
+- El runtime ejecuta la atención y los expertos compartidos en la CPU. La GPU
+  solo aloja la caché de expertos enrutados, aunque el planificador ya calcula
+  el reparto objetivo.
+
+## 7. Próximos pasos recomendados
+
+1. Atención, expertos compartidos y KV en la GPU dentro del runtime.
+2. Política de fallos de la caché de expertos: calcular los fallos en la CPU y
+   admitir un experto en su segundo acceso.
+3. Paralelismo de contexto y entropía cruzada por bloques, para la extensión a
+   262k.
+4. Offload a CPU del estado del optimizador, para poder hacer fine-tuning en
+   un solo nodo.
+5. Validación con NCCL en un nodo multi-GPU, comparando las cifras derivadas
+   con mediciones reales.

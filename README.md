@@ -1,0 +1,361 @@
+<p align="center">
+  <img src="docs/assets/logo.svg" width="96" height="96" alt="PROMETHEUS-60B logo">
+</p>
+
+<h1 align="center">PROMETHEUS-60B</h1>
+
+<p align="center">
+  <b>Sparse Mixture-of-Experts Agentic Coding &amp; Reasoning Engine</b><br>
+  60.47B total / 3.51B active parameters · 262,144-token context · full-stack (model, training, runtime, agent)
+</p>
+
+<p align="center">
+  <a href="https://github.com/kazah-png/prometheus-60b/actions/workflows/ci-python.yml"><img src="https://github.com/kazah-png/prometheus-60b/actions/workflows/ci-python.yml/badge.svg" alt="ci-python"></a>
+  <a href="https://github.com/kazah-png/prometheus-60b/actions/workflows/ci-cpp.yml"><img src="https://github.com/kazah-png/prometheus-60b/actions/workflows/ci-cpp.yml/badge.svg" alt="ci-cpp"></a>
+  <a href="https://github.com/kazah-png/prometheus-60b/actions/workflows/ci-rust.yml"><img src="https://github.com/kazah-png/prometheus-60b/actions/workflows/ci-rust.yml/badge.svg" alt="ci-rust"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-green" alt="license"></a>
+</p>
+
+| layer | language | what it does |
+|---|---|---|
+| `prometheus/model` | PyTorch | the 60B sparse-MoE architecture (GQA, YaRN, aux-loss-free routing), with exact parameter accounting |
+| `prometheus/training` | PyTorch | FSDP2 × expert-parallel pre-training loop, Muon/AdamW, GRPO with verifiable rewards |
+| `prometheus/quantization` | Python | GGUF v3 writer/reader, Q8_0/Q4_0 codecs, AWQ calibration |
+| `runtime_cpp` | C++20 (+ NVRTC CUDA) | mmap GGUF runtime, SIMD kernels, quantized KV cache, VRAM expert LRU cache |
+| `agent_rust` | Rust | streaming tool-call parser, sandboxed tools, repository map, loop guard, verifiers |
+
+> **Status: honest summary.** The architecture, training, RL, quantization,
+> runtime and agent code all run and are tested at small scale (0.82M- and
+> 139.5M-parameter configurations, 2–4-process CPU clusters, an RTX 4060).
+> **No 60B weights have been trained**, so this repository contains no
+> benchmark scores, no 60B loss curves and no 60B throughput measurements.
+> Every number below is either *measured* (with host and command) or *derived*
+> (arithmetic on exact counts and measured bandwidths), and is labelled as such.
+
+---
+
+## Contents
+
+1. [Architecture](#1-architecture)
+2. [Parameter breakdown](#2-parameter-breakdown)
+3. [Hybrid VRAM/RAM inference pipeline](#3-hybrid-vramram-inference-pipeline)
+4. [Hardware sizing guide](#4-hardware-sizing-guide)
+5. [Build, test and run](#5-build-test-and-run)
+6. [What has been verified](#6-what-has-been-verified)
+7. [Limitations and roadmap](#7-limitations-and-roadmap)
+8. [Documentation, citation and licence](#8-documentation-citation-and-licence)
+
+---
+
+## 1. Architecture
+
+| | |
+|---|---|
+| layers | 48 (2 dense + 46 MoE), hidden 4,096, RMSNorm pre-norm |
+| attention | GQA 32 query / 8 KV heads, head_dim 128 |
+| position | RoPE θ = 1e6 + YaRN (factor 8 over 32,768) → 262,144 tokens |
+| MoE | **312 routed experts × SwiGLU 320**, top-4, sigmoid router, route scale 2.5, + 2 shared experts |
+| balancing | auxiliary-loss-free bias (no gradient) + sequence-level router z-loss |
+| dense FFN | SwiGLU 14,336 in layers 0–1 |
+| vocab | 151,936; ChatML + reasoning / `tool_call` / `tool_response` control tokens; untied LM head |
+
+> **Deviation from the original brief, stated up front.** The brief asked for
+> 64 experts × width 2,048. Those dimensions give **80.03B total / 9.32B
+> active**, not 60B / 3.5B. PROMETHEUS-60B therefore keeps every other
+> dimension and uses **fine-grained experts (312 × 320)**, which yields
+> **60.47B / 3.51B**.
+>
+> Total parameters scale with *E·m* and active parameters with *k·m*, so
+> expert granularity is the only lever that moves the two independently. The
+> literal spec is kept as `SPEC_LITERAL`, and a test pins its 80,026,147,712
+> count. See [docs/ARCHITECTURE.md §2](docs/ARCHITECTURE.md).
+
+### MoE routing (one of 46 MoE layers)
+
+```mermaid
+flowchart LR
+    x["h ∈ ℝ⁴⁰⁹⁶"] --> N[RMSNorm]
+    N --> G["router W_g (312 × 4096), fp32"]
+    G --> S["s = sigmoid(logits)"]
+    S --> B["select top-4 on s + b<br/>(b: balance bias, no grad)"]
+    B --> W["gate = s_top4 / Σ s_top4 × 2.5<br/>(unshifted scores)"]
+    N --> D{"dispatch<br/>(bucketed · Triton grouped GEMM · EP all-to-all)"}
+    W --> D
+    D --> E1[expert i₁] & E2[expert i₂] & E3[expert i₃] & E4[expert i₄]
+    N --> SH["2 shared experts (always on)"]
+    E1 & E2 & E3 & E4 & SH --> SUM((Σ)) --> R["+ residual"]
+    B -. "token counts → EMA → b ← b − γ(E·load − 1)" .-> B
+```
+
+### Training system (FSDP2 × expert parallelism)
+
+```text
+            mesh [dp_shard, ep]              e.g. 8 × 8 = 64 ranks
+ ┌──────────────────────────────────────────────────────────────────┐
+ │ rank (d,e):  attention · router · shared · norms → FSDP2 / world │
+ │              experts e·39 … e·39+38          → FSDP2 / dp_shard  │
+ │              embed_tokens, lm_head           → own FSDP2 units   │
+ │                                                                  │
+ │  tokens ──all-to-all(ep)──▶ owner rank ──experts──▶ all-to-all ──┘
+ │  grads: reduce-scatter (fp32) · experts ×1/ep · EP-aware clip   │
+ │  Muon: full-matrix Newton–Schulz for 2-D shards, local for       │
+ │        expert stacks · AdamW for embeddings/norms/router        │
+ └──────────────────────────────────────────────────────────────────┘
+```
+
+## 2. Parameter breakdown
+
+Output of `python scripts/verify_60b_math.py`. The analytic formula, a meta-device
+instantiation of the full model, and an independent recount must agree exactly.
+
+| component | parameters | share | active / token |
+|---|---:|---:|---:|
+| embedding | 622,329,856 | 1.03 % | — |
+| LM head (untied) | 622,329,856 | 1.03 % | (622,329,856) |
+| attention q/k/v/o | 2,013,265,920 | 3.33 % | 2,013,265,920 |
+| dense FFN (layers 0–1) | 352,321,536 | 0.58 % | 352,321,536 |
+| routed experts (46 × 312) | 56,434,360,320 | 93.33 % | 723,517,440 |
+| shared experts (46 × 2) | 361,758,720 | 0.60 % | 361,758,720 |
+| router (+ balance bias) | 58,800,144 | 0.10 % | 58,800,144 |
+| RMSNorm | 397,312 | 0.00 % | 397,312 |
+| **total** | **60,465,563,664** | 100 % | **3,510,061,072** (non-embedding) |
+
+The active count is 4,132,390,928 if the LM head is included.
+
+Weight memory: fp32 225.3 GiB · bf16 112.6 GiB · Q8_0 59.8 GiB · Q4_0 31.7 GiB.
+
+## 3. Hybrid VRAM/RAM inference pipeline
+
+```mermaid
+flowchart TB
+    F["model.gguf<br/>mmap / CreateFileMapping, zero-copy views"] --> RS
+    F --> EX
+    subgraph host["host RAM (page cache)"]
+        RS["resident set 4.03B params<br/>attention · norms · router · shared · embed · head"]
+        EX["routed experts 56.43B params<br/>14,352 experts × 2.11 MiB (Q4_0)"]
+    end
+    subgraph gpu["GPU VRAM"]
+        LRU["expert LRU cache<br/>(layer, expert) → gate/up/down"]
+    end
+    T[token] --> ATT["attention + Q8_0 KV cache<br/>(CPU today)"] --> RT["router: top-4 of 312"]
+    RT -->|hit| LRU -->|"NVRTC GEMV + SwiGLU"| SUM((Σ))
+    RT -->|miss| UP["upload (cuMemcpyHtoD)"] --> LRU
+    RT -->|"no GPU / cache off"| CPU["AVX2·NEON Q4_0×Q8_0 GEMV<br/>persistent thread pool"] --> SUM
+    EX -.-> UP
+    EX -.-> CPU
+    RS -.-> ATT
+    SUM --> NEXT[next layer]
+```
+
+- **Today**, attention, the shared experts and the dense layers run on the CPU,
+  and the GPU executes the routed experts held in the VRAM cache.
+- The residency planner (`prometheus-run inspect --vram-mb N`) already computes
+  the VRAM split for the target design, which also puts the resident set and
+  the KV cache in VRAM. Wiring that into the engine is the top item on the
+  roadmap.
+- Details: [docs/MEMORY_OFFLOADING.md](docs/MEMORY_OFFLOADING.md).
+
+## 4. Hardware sizing guide
+
+### 4.1 Training (derived from `estimate_rank_memory`, layout as executed)
+
+The setting is seq 8,192 and micro-batch 1, with fp32 master weights, gradients
+and optimizer state, bf16 gathers, selective checkpointing and logits included.
+Figures are GiB per GPU.
+
+| cluster | mesh dp × ep | GiB / GPU | verdict |
+|---|---|---:|---|
+| 8 × H100 80 GB (1 node) | 1 × 8 | 120.7 | **does not fit**: full-parameter pre-training or GRPO of the 60B needs more GPUs (or optimizer offload, not implemented) |
+| 16 × H100 80 GB | 2 × 8 | 78.1 | borderline, no headroom |
+| 32 × H100 80 GB | 4 × 8 | 56.9 | fits |
+| 64 × H100 80 GB (default `training_fsdp_ep.yaml`) | 8 × 8 | 46.2 | fits; 39 experts per EP rank |
+
+Context extension to 32k+ makes the activations and logits alone 133 GiB per
+GPU. It needs context parallelism and chunked cross-entropy, and neither is
+implemented. The development configurations train on a laptop-class CPU: tiny
+(0.82M) in seconds and debug (139.5M) at about 100–120 tokens/s (measured,
+i5-12400F).
+
+### 4.2 Local inference of the 60B model (derived)
+
+The table assumes Q4_0 weights (31.7 GiB total), a Q8_0 KV cache at 32k
+context (3.19 GiB) and routed experts in host RAM.
+
+| machine | fits? | expert cache in VRAM | notes |
+|---|---|---|---|
+| RTX 4060 8 GB + 32 GB DDR5 | technically, with paging | ~1.6 GiB ≈ 5 % of experts | the 29.6 GiB expert tier does not stay in RAM next to the OS, so expect SSD paging; ceiling ≈ 7–17 tok/s when experts come from NVMe |
+| RTX 4060 8 GB + 64 GB DDR5 | yes | ~1.6 GiB ≈ 5 % | experts stay in page cache; target-design ceiling ≈ 36 tok/s at 4k, ≈ 24 tok/s at 32k |
+| RTX 4090 24 GB + 64 GB DDR5 | yes | ~17.6 GiB ≈ 60 % | the hit rate decides throughput; measure it with `bench --cuda-experts` |
+| 1 × H100 80 GB | yes, fully resident | all experts (29.6 GiB) | no host streaming |
+| 262k context | add 25.5 GiB of Q8_0 KV | — | on ≤ 24 GB cards the KV cache must live in host RAM |
+
+The tok/s figures are **upper bounds**. They are derived from bandwidths
+measured on the dev host: CPU Q4_0 GEMV 23 GB/s, RTX 4060 Q4_0 GEMV 228 GB/s,
+PCIe 12.8 GB/s. They are not measurements of the 60B model, which has never
+been run. The derivation is in
+[docs/MEMORY_OFFLOADING.md §4](docs/MEMORY_OFFLOADING.md).
+
+## 5. Build, test and run
+
+### 5.1 Requirements
+
+These are the versions used during development. Newer versions should work.
+
+| tool | dev host | needed for |
+|---|---|---|
+| Python | 3.11 | everything in `prometheus/` |
+| PyTorch | 2.15 (CPU wheel) | model, training, RL. FSDP2/EP tests use the gloo backend, so no GPU is needed |
+| CMake ≥ 3.20 + a C++20 compiler | MSVC 19.44; GCC/Clang in CI | `runtime_cpp` |
+| Rust | 1.98 (MSVC) | `agent_rust` |
+| NVIDIA driver + NVRTC | driver 610.88, NVRTC 12.9 | optional GPU expert cache; **no CUDA toolkit or nvcc needed** |
+
+### 5.2 Linux / macOS
+
+```bash
+git clone https://github.com/kazah-png/prometheus-60b.git && cd prometheus-60b
+python3 -m venv .venv && source .venv/bin/activate
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install numpy pyyaml pytest
+
+make verify          # 60B / 3.5B parameter math
+make build-cpp       # cmake -S . -B build && cmake --build build
+make test            # verify + CTest + pytest + cargo fmt/clippy/test
+```
+
+### 5.3 Windows (PowerShell, MSVC)
+
+```powershell
+py -3.11 -m venv .venv; .\.venv\Scripts\Activate.ps1
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install numpy pyyaml pytest cmake ninja
+# from an "x64 Native Tools" prompt (or after vcvars64.bat):
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release; cmake --build build
+ctest --test-dir build --output-on-failure
+python scripts\verify_60b_math.py; python -m pytest tests
+cd agent_rust; cargo test
+```
+
+GPU tests run automatically when an NVIDIA driver is present. If NVRTC is not on
+the loader path, point to it with `PROMETHEUS_NVRTC`. A pip-installed copy
+works: `pip install nvidia-cuda-nvrtc-cu12`, then use
+`.../site-packages/nvidia/cuda_nvrtc/bin/nvrtc64_120_0.dll`.
+
+### 5.4 Running things
+
+```bash
+# parameter audit (any config)
+python -m prometheus.eval.parameter_audit --config configs/prometheus_60b_a3_5b.yaml
+
+# pre-training: single process (CPU or 1 GPU)
+python -m prometheus.training.pretrain --model-config tiny --steps 60 --seq-len 128 --out-dir runs/tiny
+python -m prometheus.training.pretrain --model-config configs/prometheus_debug_150m.yaml \
+       --train-config configs/training_fsdp_ep.yaml --steps 100 --seq-len 512 --out-dir runs/debug
+# pre-training: FSDP2 x expert parallel (dp_shard * ep must equal the number of processes)
+torchrun --nproc-per-node 8 -m prometheus.training.pretrain --model-config configs/prometheus_debug_150m.yaml \
+       --dp-shard 2 --ep 4 --dtype bfloat16 --activation-checkpointing selective --checkpoint-layers 2 6 10
+
+# export to GGUF and run the C++ runtime
+python scripts/export_gguf.py --preset debug --type q4_0 --out build/debug_q4_0.gguf
+build/prometheus-run inspect  build/debug_q4_0.gguf --vram-mb 8192 --ctx 32768
+build/prometheus-run generate build/debug_q4_0.gguf --tokens 1,2,3 --n 32
+build/prometheus-run bench    build/debug_q4_0.gguf --n 128 --cuda-experts --expert-cache-mb 64
+build/prometheus-run selftest
+
+# agent: parse a token stream, map a repo, run a tool, verify, or drive an episode
+cd agent_rust
+cargo run -- repo-map .. --budget 800
+cargo run -- tool .. '{"name":"search_code","arguments":{"pattern":"fn dispatch"}}'
+cargo run -- verify ../agent_rust
+cargo run -- run --root /path/to/repo --task "fix the failing test" --model-cmd "<your model server cmd>" --max-turns 20
+```
+
+When a run names a cluster YAML on a single process, the loop keeps the YAML's
+optimizer and checkpoint policy and collapses the mesh to 1 × 1.
+
+GRPO from Python:
+
+```python
+from prometheus.model.transformer import PrometheusForCausalLM
+from prometheus.model.config import debug_config
+from prometheus.training.rlvr_grpo import GRPOConfig, GRPOTrainer, ModelPolicy
+from prometheus.training.verifiers import VerifierSuite
+
+model = PrometheusForCausalLM(debug_config())
+policy = ModelPolicy(model, decode=my_tokenizer_decode)
+trainer = GRPOTrainer(policy, VerifierSuite(), GRPOConfig(group_size=8, kl_coeff=0.04))
+history = trainer.train(prompts, steps=100)   # prompts: [(prompt_ids, prompt_text), ...]
+```
+
+## 6. What has been verified
+
+These are the numbers from the final run on the dev host (Windows 11, i5-12400F,
+RTX 4060 8 GB, 32 GB RAM).
+
+| suite | result |
+|---|---|
+| `scripts/verify_60b_math.py` | PASS: 60,465,563,664 total / 3,510,061,072 active; three counts agree |
+| `pytest tests` (183 tests, including CUDA and multi-process) | 183 passed |
+| C++ unit tests (`prometheus-tests`) | 187 checks, 0 failures (GPU tests included) |
+| CTest | 3 / 3 |
+| `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` | clean; 27 unit + 4 integration tests |
+| Linux build check | all C++ sources compile and link with clang (zig c++) for x86_64-linux-gnu, and compile for aarch64-linux-gnu (NEON); Rust `cargo check`/`clippy` for x86_64-unknown-linux-gnu. **Not executed on Linux**: WSL is unavailable on the dev host |
+
+Selected measurements. Each one is reproducible with the referenced test or
+command.
+
+| what | result |
+|---|---|
+| FSDP2 × EP vs single process, 2–4 gloo ranks | gradients equal to ≤ 5.5e-7 (relative); parameters after one Muon+AdamW step equal to ≤ 4.8e-5 |
+| distributed loop (EP=2 / bf16 FSDP2 / 2×2 + selective checkpointing) | all ranks agree; loss 6.25 → 3.1–3.7 in 12 steps |
+| tiny model pre-training (60 steps, CPU) | loss 6.26 → 0.47 on a learnable synthetic corpus |
+| aux-loss-free balancing (tiny, 150 steps) | load deviation 0.112 (off) → 0.051 (γ = 1e-3) → 0.029 (γ = 1e-2), same final loss |
+| GRPO toy verifiable task | mean reward 0.03 → 0.99 in 40 steps |
+| C++ vs PyTorch logits, exact mode | max \|Δ\| ≈ 1e-7 (F32, Q8_0, Q4_0) |
+| GPU Q4_0 GEMV, RTX 4060 | 228–235 GB/s (first kernel version: 31.6 GB/s) |
+| CPU Q4_0 GEMV, i5-12400F | 22.6–23.4 GB/s |
+| debug model decode (139.5M, Q4_0, 128 steps) | CPU 113–209 tok/s (range spans background load); GPU experts with a 64 MiB LRU: 182–191 tok/s at a 95 % hit rate |
+| agent episode | patches a failing crate, `cargo test` passes inside the sandbox, verifier reward 1.0 |
+
+## 7. Limitations and roadmap
+
+Not done, and not claimed:
+
+- The 60B model has not been trained. There are no benchmarks and no 60B
+  throughput or memory measurements.
+- FSDP2/EP is verified on CPU (gloo, ≤ 4 processes). It has not been run with
+  NCCL on GPUs or across nodes.
+- Pipeline/tensor/context parallelism are planned but not executed, so
+  long-context (32k+) training is not supported yet.
+- The Triton grouped-GEMM kernel has not been executed: there is no Triton
+  wheel on the Windows dev host. Its PyTorch fallback is tested.
+- The C++ runtime runs attention and the shared experts on the CPU. The GPU
+  holds only the routed-expert cache.
+- On Linux the C++ code is compiled and linked but has not been executed
+  locally.
+
+Next steps, in priority order:
+
+1. GPU-resident attention, shared experts and KV cache in the runtime
+   (the planner already sizes them).
+2. A miss policy for the expert cache: compute misses on the CPU and admit an
+   expert on its second touch.
+3. Context parallelism plus chunked cross-entropy for the 262k extension stage.
+4. Optimizer-state CPU offload so a single 8-GPU node can fine-tune.
+5. NCCL validation on a multi-GPU node, recording measured tokens/s and memory
+   alongside the derived estimates.
+
+## 8. Documentation, citation and licence
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): model, parameter derivation,
+  routing, distributed layout and its verification.
+- [docs/MEMORY_OFFLOADING.md](docs/MEMORY_OFFLOADING.md): tiers, quantization,
+  measured bandwidths, 60B sizing.
+- [docs/RLVR_METHODOLOGY.md](docs/RLVR_METHODOLOGY.md): verifiers, GRPO
+  objective, evidence.
+- [docs/INFORME_INGENIERIA.md](docs/INFORME_INGENIERIA.md): engineering
+  report for v0.1.0 (Spanish). It covers decisions, bugs found, measurements
+  and limitations.
+- [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md) ·
+  [CITATION.cff](CITATION.cff)
+
+Maintained by [@kazah-png](https://github.com/kazah-png). Licensed under the [Apache License 2.0](LICENSE).

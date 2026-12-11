@@ -1,0 +1,65 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prometheus-60b"
+version = "0.1.0"
+description = "PROMETHEUS-60B: sparse MoE agentic coding & reasoning engine (60B total / 3.5B active)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "kazah-png" }]
+maintainers = [{ name = "kazah-png" }]
+keywords = ["mixture-of-experts", "llm", "cuda", "gguf", "rlvr", "grpo", "agents"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: C++",
+    "Programming Language :: Rust",
+    "License :: OSI Approved :: Apache Software License",
+]
+dependencies = [
+    "torch>=2.3",
+    "numpy>=1.24",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+train = ["triton>=3.0; platform_system != 'Windows'", "safetensors>=0.4"]
+dev = ["pytest>=7.4", "pytest-timeout>=2.1", "ruff>=0.4", "mypy>=1.8"]
+cuda = ["triton>=3.0; platform_system != 'Windows'"]
+
+[project.urls]
+Homepage = "https://github.com/kazah-png/prometheus-60b"
+Repository = "https://github.com/kazah-png/prometheus-60b"
+Issues = "https://github.com/kazah-png/prometheus-60b/issues"
+Changelog = "https://github.com/kazah-png/prometheus-60b/blob/main/CHANGELOG.md"
+
+[project.scripts]
+prometheus-audit = "prometheus.eval.parameter_audit:main"
+
+[tool.setuptools.packages.find]
+include = ["prometheus*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+markers = [
+    "slow: tests that take more than a few seconds",
+    "gpu: requires a CUDA device with Triton",
+]
+filterwarnings = ["ignore::UserWarning:torch.*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+exclude = ["build", "dist", ".venv*"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501", "B008"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+warn_unused_ignores = false

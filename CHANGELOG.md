@@ -1,0 +1,100 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+Nothing yet.
+
+## [0.1.0] - 2026-12-11
+
+First public cut. Everything below is implemented and covered by tests. No
+60B weights were trained (see "Known limitations").
+
+### Architecture and accounting
+- PyTorch implementation of PROMETHEUS-60B. It has 48 layers, hidden 4096,
+  GQA 32/8 with head_dim 128, and 2 dense layers (FFN 14,336). The other 46
+  layers are MoE with 312 routed experts of width 320, top-4 routing and 2
+  shared experts. YaRN RoPE (θ = 1e6, factor 8 over 32,768 tokens) reaches
+  262,144 positions. The LM head is untied.
+- Exact parameter accounting: **60,465,563,664 total** and **3,510,061,072
+  active per token (non-embedding)**. Three methods agree on this count: the
+  analytic formula, a meta-device module tree and an independent recount.
+- The brief's literal dimensions (64 experts × 2,048 width) give 80.03B total
+  and 9.32B active, not 60B/3.5B. They are kept as `SPEC_LITERAL` and pinned by
+  a test. See `docs/ARCHITECTURE.md` §2.
+- Router load balancing without an auxiliary loss. A non-gradient bias term
+  shifts top-k selection, while gate values still come from the unshifted
+  scores. A sequence-level z-loss is also applied. The proportional update
+  uses relative error, `rate · (E·load − 1)`, so the rate is on the same
+  scale as the DeepSeek-V3 sign rule, which is also available.
+- Agentic special tokens (ChatML, reasoning, `tool_call` and `tool_response`
+  tags) are exported into GGUF metadata.
+
+### Training
+- `prometheus.training.pretrain` is an end-to-end loop. It reads packed
+  memory-mapped data, masks targets that cross document boundaries or fall on
+  padding, and supports grad accumulation and bf16 autocast on CUDA. It also
+  supports selective and full activation checkpointing. Each step clips the
+  global gradient norm, uses a Muon/AdamW hybrid optimizer with warmup + cosine
+  scheduling, and runs a synchronized router-bias update. Metrics go to JSONL,
+  and per-rank checkpoints resume bit-exactly.
+- FSDP2 × expert parallelism on a `[dp_shard, ep]` device mesh. Tokens are
+  dispatched with a differentiable all-to-all. Experts are FSDP-sharded over
+  `dp_shard` and all other parameters over the world. Expert gradients are
+  rescaled by 1/ep, and the global norm accounts for EP.
+- Muon handles FSDP2 correctly. 2-D shards are gathered for Newton–Schulz;
+  expert stacks sharded on dim 0 are processed locally.
+- GRPO with verifiable rewards. Rewards come from format, compile, unit-test
+  and Lean proof verifiers. The loss is PPO-clip with a k3 KL term against a
+  frozen reference model.
+
+### Runtime (C++20)
+- GGUF v3 memory-mapped loader (`mmap` / `CreateFileMapping`). Includes Q8_0
+  and Q4_0 AVX2/FMA kernels, NEON kernels and scalar fallbacks.
+- Persistent thread pool with generation-tagged work tickets.
+- Quantized Q8_0 KV cache, an exact f32 mode and a residency planner.
+- LRU expert cache with a host-staging backend and a CUDA backend. The CUDA
+  backend loads the driver API and NVRTC at run time, so no CUDA toolkit is
+  needed to build.
+- The coalesced CUDA Q4_0/Q8_0 GEMV gives every block to 4 lanes; previously
+  each lane read a whole block. The Q4_0 GEMV went from 31.6 to 228–235 GB/s
+  on an RTX 4060 (measured).
+
+### Agent (Rust)
+- Streaming protocol parser that tolerates tags split across chunk boundaries.
+- Sandboxed tools: read, write, patch, search, run_command and git_diff. The
+  sandbox enforces a path jail, an environment allow-list, timeouts and output
+  caps.
+- Multi-language repository map, loop and oscillation detection, context
+  compaction and compile/test verifiers.
+
+### Fixed
+- `HybridMuonAdamW` stored `grad_clip` but never applied it. It now clips the
+  global norm, including DTensor and EP shards.
+- A padding query had an attention row that was entirely `-inf`. Softmax
+  turned it into NaN, and `0 · NaN` then contaminated every gradient. Padding
+  queries now attend to themselves.
+- The proportional router-bias rule had a step size that shrank with `1/E`.
+  With E=12 and rate 1e-3 it did almost nothing.
+- GRPO padded each group to its own maximum length but stacked all groups
+  together, so prompts whose completions differed in length crashed
+  `torch.stack`. Padding is now global, and `zero_variance_groups` is
+  reported.
+- `estimate_rank_memory` modelled an older layout with experts replicated
+  across `dp_shard`. It now matches `parallelize_model` and includes
+  gradients, the all-gather peak and logits.
+- The sandbox environment allow-list lacked `ProgramFiles(x86)` and related
+  variables, so MSVC linking failed inside the agent sandbox.
+
+### Known limitations
+- The 60B model has not been trained. All learning results come from the tiny
+  (0.82M) and debug (139.5M) configurations on CPU.
+- Multi-process FSDP2/EP was verified with 2–4 gloo processes on CPU. It has
+  not been run on a GPU cluster.
+- Pipeline and tensor parallelism are planned and validated by
+  `ParallelPlan`, but the training loop does not execute them.
+- Triton has no Windows wheel. Its grouped-GEMM kernel ships with a
+  numerically equivalent PyTorch fallback, and only the fallback has been run.

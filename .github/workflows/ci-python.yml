@@ -1,0 +1,48 @@
+name: ci-python
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    name: pytest (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install CPU PyTorch + test deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy pyyaml pytest
+
+      # The C++ runtime is built first so tests/test_cpp_runtime.py compares
+      # C++ logits against PyTorch instead of being skipped.
+      - name: Configure C++ runtime
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build C++ runtime
+        run: cmake --build build --config Release --parallel
+
+      - name: Parameter math (60B total / 3.5B active)
+        run: python scripts/verify_60b_math.py
+
+      - name: pytest
+        run: python -m pytest tests -q -rs

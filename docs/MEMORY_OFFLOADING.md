@@ -1,0 +1,185 @@
+# Memory tiers and expert offloading
+
+The routed experts are **93.3 %** of PROMETHEUS-60B's parameters (56.43B of
+60.47B), but each token touches only 4 of 312 per layer. The C++ runtime
+(`runtime_cpp/`) exploits that sparsity to run on machines whose VRAM is far
+smaller than the model.
+
+Every figure on this page is labelled:
+
+- **measured**: produced on this repository's dev host (i5-12400F, 6C/12T,
+  AVX2; RTX 4060 8 GB, sm_89; 32 GB DDR5; Windows) by a command you can re-run;
+- **derived**: arithmetic on exact parameter counts and measured bandwidths.
+
+The 60B model has never been run, because no trained weights exist. Every 60B
+throughput figure below is therefore *derived*.
+
+## 1. Tiers
+
+```mermaid
+flowchart LR
+    subgraph disk["GGUF file (mmap, zero-copy)"]
+        W[all tensors]
+    end
+    subgraph host["Host RAM / page cache"]
+        R["resident set ≈ 4.03B params<br/>attention · norms · routers · shared experts · embeddings · LM head"]
+        X["routed experts 56.43B params<br/>(14,352 experts × 2.11 MiB at Q4_0)"]
+    end
+    subgraph gpu["VRAM"]
+        C["LRU expert cache<br/>(budget = VRAM − resident plan − KV − reserve)"]
+    end
+    W --> R
+    W --> X
+    X -- "miss: upload gate/up/down (cuMemcpyHtoD)" --> C
+    C -- "hit: SwiGLU on GPU (NVRTC GEMV)" --> OUT((expert output))
+    X -- "no cache: SwiGLU on CPU (AVX2/NEON Q4_0·Q8_0)" --> OUT
+```
+
+| tier | contents | implementation |
+|---|---|---|
+| file | every tensor | `GGUFFile` maps the file read-only (`mmap` / `CreateFileMapping`). Tensor descriptors are parsed in place, and `TensorView`s point straight into the mapping. |
+| host | resident set + all routed experts | Pages are faulted in on first touch. The OS page cache decides what stays in RAM. |
+| VRAM | LRU cache of routed experts | `ExpertCache`. The key is `(layer, expert)`; misses upload gate/up/down and evict least-recently-used entries until the new expert fits. |
+
+### What runs where today
+
+| computation | device |
+|---|---|
+| routed experts in the VRAM cache (`--cuda-experts`) | **GPU** (NVRTC-compiled GEMV + SiLU·mul) |
+| routed experts without a cache | CPU (SIMD kernels, persistent thread pool) |
+| attention, KV cache, norms, router, shared experts, dense layers, LM head | **CPU** |
+
+> **Known gap.** `plan_residency` already classifies the resident set and
+> computes how much VRAM it needs (`prometheus-run inspect --vram-mb N`).
+> However, the engine does **not** yet execute attention or the shared
+> experts on the GPU. Moving that resident set to the GPU, together with a
+> device-side KV cache, is the next step for the CUDA backend. Until then the
+> GPU accelerates the routed experts only.
+
+## 2. Quantisation formats
+
+| format | block | bytes / weight | used for |
+|---|---|---:|---|
+| F32 | — | 4 | norms, router (selection must be exact), RoPE table |
+| F16 | — | 2 | optional |
+| Q8_0 | 32 values + fp16 scale | 34/32 = 1.0625 | weights, KV cache, activations in fast mode |
+| Q4_0 | 32 nibbles + fp16 scale | 18/32 = 0.5625 | weights (default for experts) |
+
+The Python reference codecs in `prometheus/quantization/quantize_gguf.py` are
+bit-compatible with the C++ kernels. The AWQ calibration in
+`awq_calibration.py` searches per-input-channel scales that minimise the
+quantised output error before export.
+
+### Accuracy of the runtime (measured)
+
+These runs export debug and tiny PyTorch models to GGUF and compare logits
+(`tests/test_cpp_runtime.py`):
+
+| mode | weights | max \|Δlogit\| vs PyTorch |
+|---|---|---:|
+| exact (`--kv f32 --exact`) | F32 / Q8_0 / Q4_0 (dequantised reference) | ≈ 1e-7 |
+| fast (Q8_0 KV + Q8_0 activations) | Q8_0 / Q4_0 | 1e-3 … 4e-2 |
+| experts in VRAM vs CPU (debug model) | Q4_0 | 1.8e-7 |
+
+The larger fast-mode differences come from top-k flips. When the router margin
+between the 4th and 5th expert is tiny (1.75e-4 was measured), activation
+quantisation can change which expert is selected.
+
+## 3. Measured kernel and transfer bandwidth
+
+Commands: `prometheus-run bench-kernels`, `bench-cuda --mb 256` and
+`bench <gguf> --n 128` (3 repetitions each).
+
+| quantity | result |
+|---|---:|
+| CPU Q4_0 GEMV (AVX2, 12 threads) | 22.6–23.4 GB/s |
+| GPU Q4_0 GEMV (RTX 4060, coalesced kernel) | 228–235 GB/s (≈ 85 % of the 272 GB/s spec) |
+| GPU Q4_0 GEMV, first kernel version (one lane per block) | 31.6 GB/s |
+| host → device, pinned | 12.8 GB/s |
+| host → device, pageable | 9.5–11.0 GB/s |
+
+### Debug model (139.5M params, Q4_0 GGUF, 128 decode steps)
+
+| configuration | tok/s (measured) | expert-cache hit rate | uploaded |
+|---|---:|---:|---:|
+| CPU, 12 threads | 113–209 | — | — |
+| CPU, 1 thread | 50–66 | — | — |
+| CUDA experts, 8 MiB LRU | 147–158 | 34.1 % | 400 MiB |
+| CUDA experts, 64 MiB LRU | 182–191 | 95.4 % | 27.8 MiB |
+
+The ranges are wide because the host carried 60–70 % background CPU load
+during part of the measurements. The best-of-3 values are the ones least
+affected. On a model this small, per-call overheads dominate GPU time, so the
+debug numbers say nothing about 60B throughput.
+
+## 4. Sizing the 60B model (derived)
+
+Per-token decode traffic at Q4_0:
+
+| item | bytes per token |
+|---|---:|
+| active routed experts: 4 × 46 layers × 3·4096·320 × 0.5625 | 407 MB |
+| resident active weights (attention, dense, shared, router, LM head) | 1.92 GB |
+| Q8_0 KV read at 4k / 32k / 262k context | 0.43 / 3.42 / 27.4 GB |
+
+Static footprint:
+
+| item | size |
+|---|---:|
+| resident set at Q4_0 (4.03B params) | 2.11 GiB |
+| all routed experts at Q4_0 | 29.56 GiB (Q8_0: 55.8 GiB) |
+| one expert at Q4_0 | 2.11 MiB |
+| Q8_0 KV cache at 32k / 128k / 262k | 3.19 / 12.75 / 25.5 GiB |
+
+### Throughput ceilings (derived, upper bounds)
+
+Take a single RTX 4060 with the resident set and KV in VRAM (the target
+design), routed experts computed on the CPU at the measured 23 GB/s, and
+everything serial with perfect bandwidth:
+
+- experts on CPU: 407 MB / 23 GB/s ≈ 17.7 ms;
+- resident set on GPU: 1.92 GB / 228 GB/s ≈ 8.4 ms;
+- KV at 4k: ≈ 1.9 ms → **≤ ≈ 36 tok/s**; at 32k: ≈ 15 ms → **≤ ≈ 24 tok/s**.
+
+These are ceilings for the *target* design, not predictions of the current
+engine. Today attention runs on the CPU, so it would be slower.
+
+Uploading every miss over PCIe (407 MB / 12.8 GB/s ≈ 32 ms) costs more than
+computing it on the CPU. On small-VRAM cards the cache is therefore only worth
+it for experts with temporal locality. Two improvements are planned: an
+admission policy (cache on the second touch) and computing misses on the CPU.
+
+### Host RAM
+
+The routed experts need 29.6 GiB at Q4_0.
+
+- **64 GB host:** comfortable; the whole expert tier stays in the page cache.
+- **32 GB host:** the expert tier does not fit next to the OS and the resident
+  set. Pages get evicted and re-read from disk. At NVMe speeds of 3–7 GB/s,
+  407 MB of mostly-missed experts per token caps decode at roughly 7–17 tok/s
+  (derived), and lower under real access patterns. Use Q3-class quantisation
+  (not implemented here) or 64 GB.
+
+### VRAM budget for the expert cache (derived, 32k context, Q8_0 KV)
+
+| GPU | resident set | KV 32k | reserve | LRU cache | experts cached |
+|---|---:|---:|---:|---:|---:|
+| RTX 4060 8 GB | 2.11 GiB | 3.19 GiB | ~1.1 GiB | ~1.6 GiB | ~770 / 14,352 (5 %) |
+| RTX 4090 24 GB | 2.11 GiB | 3.19 GiB | ~1.1 GiB | ~17.6 GiB | ~8,500 (60 %) |
+| H100 80 GB | 2.11 GiB | 3.19 GiB | ~1.1 GiB | all experts fit (29.6 GiB) | 100 % |
+
+How useful the cache is depends on how strongly the trained router reuses
+experts across consecutive tokens. That can only be measured once weights
+exist. Run `prometheus-run bench <gguf> --cuda-experts --expert-cache-mb N`
+and read the reported hit rate.
+
+## 5. Reproducing
+
+```bash
+python scripts/export_gguf.py --preset debug --type q4_0 --out build/debug_q4_0.gguf
+build/prometheus-run inspect build/debug_q4_0.gguf --vram-mb 64 --ctx 4096
+build/prometheus-run bench build/debug_q4_0.gguf --n 128
+build/prometheus-run bench build/debug_q4_0.gguf --n 128 --cuda-experts --expert-cache-mb 64
+build/prometheus-run bench-kernels --mb 256
+build/prometheus-run bench-cuda --mb 256        # needs an NVIDIA driver; set PROMETHEUS_NVRTC if NVRTC is not on PATH
+```

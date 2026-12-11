@@ -1,0 +1,37 @@
+# PROMETHEUS-60B — production architecture (60.47B total / 3.51B active non-embedding).
+#
+# NOTE ON THE BRIEF: the literal brief (64 experts x moe_intermediate_size 2048)
+# yields 80.03B total / 9.32B active.  See docs/ARCHITECTURE.md §2 for the
+# derivation and the deviation table; `tests/test_parameter_count.py` pins both
+# numbers so this stays honest.
+name: prometheus-60b-a3.5b
+model:
+  vocab_size: 151936
+  hidden_size: 4096
+  num_hidden_layers: 48
+  num_dense_layers: 2            # first two blocks are dense FFN for routing stability
+  num_attention_heads: 32
+  num_key_value_heads: 8         # 4:1 GQA, head_dim 128
+  head_dim: 128
+  attention_bias: false
+  num_routed_experts: 312        # fine-grained experts (brief asked 64 -> 80B)
+  num_shared_experts: 2
+  num_experts_per_tok: 4
+  moe_intermediate_size: 320     # per-expert SwiGLU width
+  dense_intermediate_size: 14336
+  route_scale: 2.5
+  gate_fn: sigmoid
+  router_bias_update_rate: 0.001
+  router_z_loss_coeff: 0.0001
+  max_position_embeddings: 262144
+  tie_word_embeddings: false
+  rms_norm_eps: 0.00001
+  initializer_range: 0.02
+rope:
+  theta: 1000000.0
+  scaling: yarn
+  factor: 8.0
+  original_max_position_embeddings: 32768
+  beta_fast: 32.0
+  beta_slow: 1.0
+  truncate: true

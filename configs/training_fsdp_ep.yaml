@@ -1,0 +1,71 @@
+# Distributed pre-training recipe: FSDP2 (replicate/fully_shard) + Expert Parallelism.
+# Consumed by prometheus.training.distributed.build_parallel_plan().
+run:
+  name: prometheus-60b-pretrain
+  seed: 1337
+  max_steps: 300000
+  seq_len: 8192
+  micro_batch_size: 1
+  grad_accum_steps: 32
+  dtype: bfloat16
+  log_every: 10
+  ckpt_every: 2000
+  out_dir: checkpoints/prometheus-60b
+
+parallel:
+  dp_shard: 8          # FSDP2 sharding group (ZeRO-3 equivalent)
+  ep: 8                # expert parallel group; 312 % 8 == 0 -> 39 experts/rank
+  tp: 1
+  pp: 1
+  # 3D mesh: [pp, dp_shard, ep]
+  mesh_dims: [pp, dp_shard, ep]
+  activation_checkpointing: selective
+  # Every layer inside this set is recomputed (attention is cheap for 262k ctx
+  # when fused; MoE dispatch buffers dominate activation memory).
+  checkpoint_layers: [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 47]
+
+optimizer:
+  kind: muon_adamw_hybrid
+  muon:
+    lr: 0.02
+    momentum: 0.95
+    nesterov: true
+    ns_steps: 5
+    weight_decay: 0.01
+    # Muon is applied to 2-D hidden matrices only.
+    apply_to: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+  adamw:
+    lr: 0.0003
+    betas: [0.9, 0.95]
+    eps: 0.00000001
+    weight_decay: 0.1
+    # Embeddings, norms, router + expert bias terms.
+    apply_to: [embed_tokens, lm_head, norm, router]
+  grad_clip: 1.0
+  schedule:
+    warmup_steps: 2000
+    min_lr_ratio: 0.1
+    cosine: true
+
+data:
+  tokens_path: data/tokenized/prometheus_pack.bin
+  index_path: data/tokenized/prometheus_pack.idx
+  vocab_size: 151936
+  packing: true
+  shuffle_buffer: 4096
+  num_workers: 8
+
+moe:
+  # Aux-loss-free balancing: bias term is nudged by (load - target) * rate.
+  bias_update_rate: 0.001
+  bias_update_interval: 10
+  z_loss_coeff: 0.0001
+
+rlvr:
+  group_size: 8
+  kl_coeff: 0.04
+  clip_ratio: 0.2
+  max_new_tokens: 1024
+  temperature: 1.0
+  verifiers: [format, compile, unit_test]
+  stage: posttrain

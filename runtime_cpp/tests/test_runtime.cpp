@@ -1,0 +1,375 @@
+// Unit tests for the C++ runtime (no external framework; registered with CTest).
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <functional>
+#include <iostream>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "cuda_backend.hpp"
+#include "engine.hpp"
+#include "gguf_loader.hpp"
+#include "kv_cache.hpp"
+#include "moe_offload.hpp"
+#include "tensor.hpp"
+
+using namespace prometheus;
+namespace fs = std::filesystem;
+
+static int g_failures = 0;
+static int g_checks = 0;
+#define CHECK(cond)                                                                  \
+    do {                                                                             \
+        ++g_checks;                                                                  \
+        if (!(cond)) {                                                               \
+            ++g_failures;                                                            \
+            std::fprintf(stderr, "  CHECK FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        }                                                                            \
+    } while (0)
+
+static std::vector<float> randn(size_t n, uint32_t seed, float scale = 1.0f) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, scale);
+    std::vector<float> v(n);
+    for (auto& x : v) x = nd(rng);
+    return v;
+}
+
+static void test_fp16() {
+    // exhaustive: every finite half converts to float and back unchanged
+    int bad = 0;
+    for (uint32_t h = 0; h < 0x10000; ++h) {
+        const uint16_t hh = static_cast<uint16_t>(h);
+        if (((hh >> 10) & 0x1f) == 0x1f) continue;  // inf / nan
+        if (fp32_to_fp16(fp16_to_fp32(hh)) != hh) ++bad;
+    }
+    CHECK(bad == 0);
+    CHECK(fp32_to_fp16(1.0f) == 0x3c00);
+    CHECK(fp32_to_fp16(-2.0f) == 0xc000);
+    CHECK(fp32_to_fp16(1e10f) == 0x7c00);  // overflow -> inf
+    CHECK(fp16_to_fp32(0x0001) > 0.0f);    // smallest subnormal survives
+}
+
+static void test_quant_roundtrip() {
+    auto x = randn(1024, 1);
+    std::vector<BlockQ8_0> q8(32);
+    std::vector<BlockQ4_0> q4(32);
+    std::vector<float> y(1024);
+    kernels::quantize_row_q8_0(x.data(), q8.data(), 1024);
+    kernels::dequantize_row(GGMLType::Q8_0, reinterpret_cast<uint8_t*>(q8.data()), y.data(), 1024);
+    double e8 = 0, s = 0;
+    for (size_t i = 0; i < x.size(); ++i) {
+        e8 += (x[i] - y[i]) * (x[i] - y[i]);
+        s += x[i] * x[i];
+    }
+    kernels::quantize_row_q4_0(x.data(), q4.data(), 1024);
+    kernels::dequantize_row(GGMLType::Q4_0, reinterpret_cast<uint8_t*>(q4.data()), y.data(), 1024);
+    double e4 = 0;
+    for (size_t i = 0; i < x.size(); ++i) e4 += (x[i] - y[i]) * (x[i] - y[i]);
+    const double sqnr8 = 10 * std::log10(s / e8), sqnr4 = 10 * std::log10(s / e4);
+    std::printf("  sqnr q8_0=%.1f dB q4_0=%.1f dB\n", sqnr8, sqnr4);
+    CHECK(sqnr8 > 38.0);
+    CHECK(sqnr4 > 17.0);
+    CHECK(type_nbytes(GGMLType::Q4_0, 64) == 36);
+    CHECK(type_nbytes(GGMLType::Q8_0, 64) == 68);
+}
+
+static void test_simd_matches_scalar() {
+    for (uint32_t seed = 0; seed < 20; ++seed) {
+        const int64_t n = 32 * (1 + seed % 9);
+        auto a = randn(static_cast<size_t>(n), seed), b = randn(static_cast<size_t>(n), seed + 100);
+        std::vector<BlockQ8_0> qa(static_cast<size_t>(n / 32)), qb(static_cast<size_t>(n / 32));
+        std::vector<BlockQ4_0> q4(static_cast<size_t>(n / 32));
+        kernels::quantize_row_q8_0(a.data(), qa.data(), n);
+        kernels::quantize_row_q8_0(b.data(), qb.data(), n);
+        kernels::quantize_row_q4_0(a.data(), q4.data(), n);
+        const float s8 = kernels::dot_q8_0_q8_0(qa.data(), qb.data(), n);
+        const float r8 = kernels::dot_q8_0_q8_0_scalar(qa.data(), qb.data(), n);
+        const float s4 = kernels::dot_q4_0_q8_0(q4.data(), qb.data(), n);
+        const float r4 = kernels::dot_q4_0_q8_0_scalar(q4.data(), qb.data(), n);
+        const float sf = kernels::dot_f32(a.data(), b.data(), n);
+        const float rf = kernels::dot_f32_scalar(a.data(), b.data(), n);
+        CHECK(std::fabs(s8 - r8) <= 1e-4f * (1 + std::fabs(r8)));
+        CHECK(std::fabs(s4 - r4) <= 1e-4f * (1 + std::fabs(r4)));
+        CHECK(std::fabs(sf - rf) <= 1e-4f * (1 + std::fabs(rf)));
+    }
+}
+
+static void test_matvec_threads_and_types() {
+    const int64_t rows = 300, cols = 1024;
+    auto w = randn(static_cast<size_t>(rows * cols), 3, 0.05f);
+    auto x = randn(static_cast<size_t>(cols), 4);
+    std::vector<float> ref(static_cast<size_t>(rows));
+    for (int64_t r = 0; r < rows; ++r) ref[static_cast<size_t>(r)] = kernels::dot_f32_scalar(&w[static_cast<size_t>(r * cols)], x.data(), cols);
+    for (GGMLType t : {GGMLType::F32, GGMLType::F16, GGMLType::Q8_0, GGMLType::Q4_0}) {
+        std::vector<uint8_t> buf(type_nbytes(t, rows * cols));
+        for (int64_t r = 0; r < rows; ++r) {
+            uint8_t* dst = buf.data() + r * type_nbytes(t, cols);
+            const float* src = &w[static_cast<size_t>(r * cols)];
+            if (t == GGMLType::F32) std::memcpy(dst, src, cols * 4);
+            if (t == GGMLType::F16)
+                for (int64_t i = 0; i < cols; ++i) reinterpret_cast<uint16_t*>(dst)[i] = fp32_to_fp16(src[i]);
+            if (t == GGMLType::Q8_0) kernels::quantize_row_q8_0(src, reinterpret_cast<BlockQ8_0*>(dst), cols);
+            if (t == GGMLType::Q4_0) kernels::quantize_row_q4_0(src, reinterpret_cast<BlockQ4_0*>(dst), cols);
+        }
+        TensorView v{"w", t, {rows, cols}, buf.data(), buf.size()};
+        std::vector<float> y1(static_cast<size_t>(rows)), y8(static_cast<size_t>(rows));
+        kernels::matvec(v, x.data(), y1.data(), false, 1);
+        kernels::matvec(v, x.data(), y8.data(), true, 8);
+        double err = 0, mag = 0;
+        for (int64_t r = 0; r < rows; ++r) {
+            err = std::max(err, static_cast<double>(std::fabs(y8[static_cast<size_t>(r)] - ref[static_cast<size_t>(r)])));
+            mag = std::max(mag, static_cast<double>(std::fabs(ref[static_cast<size_t>(r)])));
+        }
+        const double tol = t == GGMLType::Q4_0 ? 0.25 : (t == GGMLType::Q8_0 ? 0.03 : 1e-3);
+        std::printf("  matvec %-5s rel max err %.4f\n", type_name(t), err / mag);
+        CHECK(err / mag < tol);
+        if (!is_quantized(t)) CHECK(y1 == y8);
+    }
+}
+
+// Thousands of back-to-back parallel regions: catches lost wake-ups, double
+// execution of a task index, and stragglers leaking into the next region.
+static void test_thread_pool_stress() {
+    const int64_t rows = 256, cols = 512;  // 131k MACs -> takes the parallel path
+    auto w = randn(static_cast<size_t>(rows * cols), 31, 0.05f);
+    TensorView v{"w", GGMLType::F32, {rows, cols}, reinterpret_cast<const uint8_t*>(w.data()), w.size() * 4};
+    std::vector<float> ref(static_cast<size_t>(rows)), y(static_cast<size_t>(rows));
+    int mismatches = 0;
+    for (int it = 0; it < 4000; ++it) {
+        auto x = randn(static_cast<size_t>(cols), 1000 + static_cast<uint32_t>(it % 7));
+        kernels::matvec(v, x.data(), ref.data(), false, 1);
+        std::fill(y.begin(), y.end(), -12345.0f);
+        kernels::matvec(v, x.data(), y.data(), false, 0);
+        if (y != ref) ++mismatches;
+    }
+    CHECK(mismatches == 0);
+}
+
+static void test_rope() {
+    std::vector<float> inv(16);
+    for (int i = 0; i < 16; ++i) inv[static_cast<size_t>(i)] = 1.0f / std::pow(10000.0f, 2.0f * i / 32.0f);
+    auto q = randn(32, 5), k = randn(32, 6);
+    // <R(p)q, R(p+d)k> independent of p
+    auto score = [&](int p) {
+        auto qq = q, kk = k;
+        kernels::rope_inplace(qq.data(), 32, p, inv.data(), 1.0f);
+        kernels::rope_inplace(kk.data(), 32, p + 7, inv.data(), 1.0f);
+        return kernels::dot_f32_scalar(qq.data(), kk.data(), 32);
+    };
+    CHECK(std::fabs(score(0) - score(100)) < 1e-3f);
+    CHECK(std::fabs(score(3) - score(1000)) < 1e-2f);
+}
+
+static void test_kv_cache() {
+    for (KVPrecision prec : {KVPrecision::F32, KVPrecision::Q8_0}) {
+        KVCacheConfig c;
+        c.n_layers = 2;
+        c.n_kv_heads = 2;
+        c.head_dim = 32;
+        c.page_size = 4;
+        c.max_tokens = 64;
+        c.precision = prec;
+        PagedKVCache kv(c);
+        const int T = 11, H = 4, kvd = 64;
+        std::vector<std::vector<float>> ks, vs;
+        for (int t = 0; t < T; ++t) {
+            ks.push_back(randn(kvd, 10 + t));
+            vs.push_back(randn(kvd, 50 + t));
+            for (int l = 0; l < 2; ++l) kv.append(l, ks.back().data(), vs.back().data());
+        }
+        CHECK(kv.length() == T);
+        CHECK(kv.pages_in_use() == 3);
+        auto q = randn(static_cast<size_t>(H * 32), 99);
+        std::vector<float> out(static_cast<size_t>(H * 32));
+        kv.attention(1, q.data(), out.data(), H, 0.2f);
+        // naive reference
+        double maxerr = 0;
+        for (int h = 0; h < H; ++h) {
+            const int kvh = h / 2;
+            std::vector<double> sc(T);
+            double m = -1e30;
+            for (int t = 0; t < T; ++t) {
+                double s = 0;
+                for (int i = 0; i < 32; ++i) s += q[static_cast<size_t>(h * 32 + i)] * ks[static_cast<size_t>(t)][static_cast<size_t>(kvh * 32 + i)];
+                sc[static_cast<size_t>(t)] = s * 0.2;
+                m = std::max(m, sc[static_cast<size_t>(t)]);
+            }
+            double z = 0;
+            for (auto& s : sc) z += (s = std::exp(s - m));
+            for (int i = 0; i < 32; ++i) {
+                double o = 0;
+                for (int t = 0; t < T; ++t) o += sc[static_cast<size_t>(t)] / z * vs[static_cast<size_t>(t)][static_cast<size_t>(kvh * 32 + i)];
+                maxerr = std::max(maxerr, std::fabs(o - out[static_cast<size_t>(h * 32 + i)]));
+            }
+        }
+        std::printf("  kv %-4s attention max err %.2e, %zu B/token\n", kv_precision_name(prec), maxerr, kv.bytes_per_token());
+        CHECK(maxerr < (prec == KVPrecision::F32 ? 1e-4 : 5e-2));
+        kv.truncate(5);
+        CHECK(kv.length() == 5);
+        CHECK(kv.pages_in_use() == 2);
+        CHECK(kv.pages_free() == 14);
+        bool threw = false;
+        try {
+            for (int i = 0; i < 100; ++i) kv.append(0, ks[0].data(), vs[0].data());
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+    // Q8_0 row footprint for the 60B config: 8 kv heads x 128 = 1024 values -> 1088 B
+    KVCacheConfig big;
+    big.n_layers = 48;
+    big.n_kv_heads = 8;
+    big.head_dim = 128;
+    big.max_tokens = 16;
+    PagedKVCache kv60(big);
+    CHECK(kv60.bytes_per_token() == 104448);
+}
+
+static void test_lru_cache() {
+    std::vector<uint8_t> blob(4096);
+    for (size_t i = 0; i < blob.size(); ++i) blob[i] = static_cast<uint8_t>(i * 31);
+    auto mk = [&](int e) {
+        TensorView t{"x", GGMLType::F32, {4, 8}, blob.data() + e * 384, 128};
+        return ExpertSlices{t, t, t};  // 384 bytes per expert
+    };
+    ExpertCache cache(384 * 3, nullptr);
+    cache.acquire(0, 0, mk(0));
+    cache.acquire(0, 1, mk(1));
+    cache.acquire(0, 2, mk(2));
+    CHECK(cache.resident() == 3);
+    cache.acquire(0, 0, mk(0));  // hit: 0 becomes MRU
+    cache.acquire(0, 3, mk(3));  // evicts LRU = 1
+    CHECK(cache.contains(0, 0));
+    CHECK(!cache.contains(0, 1));
+    CHECK(cache.contains(0, 3));
+    CHECK(cache.stats().hits == 1);
+    CHECK(cache.stats().misses == 4);
+    CHECK(cache.stats().evictions == 1);
+    CHECK(cache.used_bytes() <= cache.budget());
+    auto v = cache.acquire(0, 3, mk(3));
+    CHECK(std::memcmp(v.gate.data, blob.data() + 3 * 384, 128) == 0);  // content copied faithfully
+    CHECK(v.gate.data != blob.data() + 3 * 384);                        // ...into the cache arena
+    ExpertCache tiny(100, nullptr);
+    auto b = tiny.acquire(0, 0, mk(0));
+    CHECK(tiny.stats().bypasses == 1);
+    CHECK(b.gate.data == mk(0).gate.data);
+}
+
+static void test_synthetic_model(const fs::path& dir) {
+    for (GGMLType t : {GGMLType::F32, GGMLType::Q8_0, GGMLType::Q4_0}) {
+        const std::string path = (dir / (std::string("synthetic_") + type_name(t) + ".gguf")).string();
+        SyntheticModelSpec spec;
+        spec.weight_type = t;
+        write_synthetic_model(path, spec);
+        GGUFFile f(path);
+        CHECK(f.tensors().size() == 4 + 3 * 6 + 3 + 2 * 8);
+        const HParams hp = HParams::from_gguf(f);
+        CHECK(hp.n_experts == 8 && hp.n_experts_used == 2 && hp.n_dense_layers == 1);
+        EngineOptions exact;
+        exact.kv_precision = KVPrecision::F32;
+        exact.quantize_activations = false;
+        exact.record_routing = true;
+        Engine e(f, exact);
+        auto logits = e.prefill({5, 9, 2, 7});
+        CHECK(static_cast<int>(logits.size()) == spec.vocab);
+        bool finite = true;
+        for (float v : logits) finite &= std::isfinite(v);
+        CHECK(finite);
+        CHECK(e.routing_trace().size() == 4);
+        CHECK(e.routing_trace()[0].size() == 2 * 2);  // 2 MoE layers x top-2
+        for (auto& tok : e.routing_trace())
+            for (int ex : tok) CHECK(ex >= 0 && ex < 8);
+
+        const auto plan = plan_residency(f, 1 << 20, 0, 0);
+        CHECK(plan.n_routed_experts == 16);
+        CHECK(plan.resident_fits);
+        CHECK(plan.routed_expert_bytes > 0);
+    }
+}
+
+static void test_cuda(const fs::path& dir) {
+    const CudaInfo& ci = cuda_info();
+    if (!ci.available) {
+        std::printf("  SKIP (cuda unavailable: %s)\n", ci.reason.c_str());
+        return;
+    }
+    std::printf("  device %s sm_%d%d via %s\n", ci.device.c_str(), ci.cc_major, ci.cc_minor, ci.nvrtc.c_str());
+    const int64_t rows = 77, cols = 256;
+    auto w = randn(static_cast<size_t>(rows * cols), 21, 0.05f);
+    auto x = randn(static_cast<size_t>(cols), 22);
+    for (GGMLType t : {GGMLType::F32, GGMLType::F16, GGMLType::Q8_0, GGMLType::Q4_0}) {
+        std::vector<uint8_t> buf(type_nbytes(t, rows * cols));
+        for (int64_t r = 0; r < rows; ++r) {
+            uint8_t* dst = buf.data() + r * type_nbytes(t, cols);
+            const float* src = &w[static_cast<size_t>(r * cols)];
+            if (t == GGMLType::F32) std::memcpy(dst, src, cols * 4);
+            if (t == GGMLType::F16)
+                for (int64_t i = 0; i < cols; ++i) reinterpret_cast<uint16_t*>(dst)[i] = fp32_to_fp16(src[i]);
+            if (t == GGMLType::Q8_0) kernels::quantize_row_q8_0(src, reinterpret_cast<BlockQ8_0*>(dst), cols);
+            if (t == GGMLType::Q4_0) kernels::quantize_row_q4_0(src, reinterpret_cast<BlockQ4_0*>(dst), cols);
+        }
+        TensorView v{"w", t, {rows, cols}, buf.data(), buf.size()};
+        std::vector<float> cpu(static_cast<size_t>(rows)), gpu(static_cast<size_t>(rows));
+        kernels::matvec(v, x.data(), cpu.data(), false, 1);  // exact (float activations) CPU path
+        cuda_matvec(v, x.data(), gpu.data());
+        double err = 0;
+        for (int64_t r = 0; r < rows; ++r) err = std::max(err, static_cast<double>(std::fabs(cpu[static_cast<size_t>(r)] - gpu[static_cast<size_t>(r)])));
+        std::printf("  gpu gemv %-5s max |cpu-gpu| = %.2e\n", type_name(t), err);
+        CHECK(err < 1e-4);
+    }
+    // Whole-model: experts in VRAM must reproduce the CPU logits.
+    const std::string path = (dir / "synthetic_cuda_q4.gguf").string();
+    SyntheticModelSpec spec;
+    spec.weight_type = GGMLType::Q4_0;
+    write_synthetic_model(path, spec);
+    GGUFFile f(path);
+    EngineOptions cpu_opts;
+    cpu_opts.kv_precision = KVPrecision::F32;
+    cpu_opts.quantize_activations = false;
+    EngineOptions gpu_opts = cpu_opts;
+    gpu_opts.cuda_experts = true;
+    gpu_opts.expert_cache_bytes = host_expert(f, 1, 0).bytes() * 5;
+    Engine ec(f, cpu_opts), eg(f, gpu_opts);
+    const std::vector<int> toks = {1, 7, 3, 9, 4, 4, 2, 8};
+    auto lc = ec.prefill(toks), lg = eg.prefill(toks);
+    double err = 0;
+    for (size_t i = 0; i < lc.size(); ++i) err = std::max(err, static_cast<double>(std::fabs(lc[i] - lg[i])));
+    std::printf("  engine cpu vs cuda-experts max |dlogit| = %.2e, %s\n", err, eg.expert_cache()->backend().name().c_str());
+    CHECK(err < 1e-4);
+    CHECK(eg.expert_cache()->stats().misses > 0);
+    CHECK(eg.expert_cache()->stats().evictions > 0);
+}
+
+int main() {
+    const fs::path dir = fs::temp_directory_path() / "prometheus_cpp_tests";
+    fs::create_directories(dir);
+    const std::vector<std::pair<const char*, std::function<void()>>> tests = {
+        {"fp16", test_fp16},
+        {"quant_roundtrip", test_quant_roundtrip},
+        {"simd_matches_scalar", test_simd_matches_scalar},
+        {"matvec_threads_and_types", test_matvec_threads_and_types},
+        {"thread_pool_stress", test_thread_pool_stress},
+        {"rope", test_rope},
+        {"kv_cache", test_kv_cache},
+        {"lru_cache", test_lru_cache},
+        {"synthetic_model", [&] { test_synthetic_model(dir); }},
+        {"cuda", [&] { test_cuda(dir); }},
+    };
+    std::printf("cpu: %s\n", kernels::detect_cpu().summary().c_str());
+    for (auto& [name, fn] : tests) {
+        const int before = g_failures;
+        try {
+            fn();
+        } catch (const std::exception& ex) {
+            ++g_failures;
+            std::fprintf(stderr, "  EXCEPTION in %s: %s\n", name, ex.what());
+        }
+        std::printf("[%s] %s\n", g_failures == before ? "PASS" : "FAIL", name);
+    }
+    std::printf("%d checks, %d failures\n", g_checks, g_failures);
+    return g_failures ? 1 : 0;
+}

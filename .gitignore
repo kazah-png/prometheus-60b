@@ -1,0 +1,34 @@
+# --- build outputs -----------------------------------------------------------
+build/
+build-*/
+cmake-build-*/
+agent_rust/target/
+dist/
+*.egg-info/
+
+# --- Python ------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv*/
+venv/
+
+# --- model artefacts, data and runs (never commit weights) -------------------
+*.gguf
+*.ref.json
+*.safetensors
+*.pt
+*.bin
+*.idx
+checkpoints/
+runs/
+data/tokenized/
+
+# --- editors / OS ------------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

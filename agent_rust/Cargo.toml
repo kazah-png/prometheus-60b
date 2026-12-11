@@ -1,0 +1,25 @@
+[package]
+name = "prometheus-agent"
+version = "0.1.0"
+edition = "2021"
+description = "Sandboxed multi-turn agentic orchestrator for PROMETHEUS-60B"
+license = "Apache-2.0"
+authors = ["kazah-png"]
+repository = "https://github.com/kazah-png/prometheus-60b"
+rust-version = "1.75"
+
+[[bin]]
+name = "prometheus-agent"
+path = "src/main.rs"
+
+[lib]
+name = "prometheus_agent"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

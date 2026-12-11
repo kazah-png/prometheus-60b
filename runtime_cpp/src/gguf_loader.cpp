@@ -1,0 +1,360 @@
+#include "gguf_loader.hpp"
+
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace prometheus {
+
+// --------------------------------------------------------------------------
+// MappedFile
+// --------------------------------------------------------------------------
+MappedFile::MappedFile(const std::string& path) : path_(path) {
+#if defined(_WIN32)
+    HANDLE f = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (f == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path);
+    LARGE_INTEGER sz;
+    if (!GetFileSizeEx(f, &sz)) {
+        CloseHandle(f);
+        throw std::runtime_error("cannot stat " + path);
+    }
+    size_ = static_cast<size_t>(sz.QuadPart);
+    if (size_ == 0) {
+        CloseHandle(f);
+        throw std::runtime_error("empty file " + path);
+    }
+    HANDLE m = CreateFileMappingA(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!m) {
+        CloseHandle(f);
+        throw std::runtime_error("CreateFileMapping failed for " + path);
+    }
+    void* p = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+    if (!p) {
+        CloseHandle(m);
+        CloseHandle(f);
+        throw std::runtime_error("MapViewOfFile failed for " + path);
+    }
+    file_ = f;
+    mapping_ = m;
+    data_ = static_cast<const uint8_t*>(p);
+#else
+    fd_ = ::open(path.c_str(), O_RDONLY);
+    if (fd_ < 0) throw std::runtime_error("cannot open " + path);
+    struct stat st {};
+    if (fstat(fd_, &st) != 0 || st.st_size == 0) {
+        ::close(fd_);
+        throw std::runtime_error("cannot stat or empty file " + path);
+    }
+    size_ = static_cast<size_t>(st.st_size);
+    void* p = mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0);
+    if (p == MAP_FAILED) {
+        ::close(fd_);
+        throw std::runtime_error("mmap failed for " + path);
+    }
+    madvise(p, size_, MADV_RANDOM);
+    data_ = static_cast<const uint8_t*>(p);
+#endif
+}
+
+MappedFile::~MappedFile() {
+#if defined(_WIN32)
+    if (data_) UnmapViewOfFile(data_);
+    if (mapping_) CloseHandle(static_cast<HANDLE>(mapping_));
+    if (file_) CloseHandle(static_cast<HANDLE>(file_));
+#else
+    if (data_) munmap(const_cast<uint8_t*>(data_), size_);
+    if (fd_ >= 0) ::close(fd_);
+#endif
+}
+
+// --------------------------------------------------------------------------
+// GGUFValue
+// --------------------------------------------------------------------------
+uint64_t GGUFValue::as_u64() const {
+    if (auto p = std::get_if<uint64_t>(&v)) return *p;
+    if (auto p = std::get_if<int64_t>(&v)) return static_cast<uint64_t>(*p);
+    if (auto p = std::get_if<bool>(&v)) return *p ? 1 : 0;
+    throw std::runtime_error("GGUF value is not an integer");
+}
+int64_t GGUFValue::as_i64() const {
+    if (auto p = std::get_if<int64_t>(&v)) return *p;
+    if (auto p = std::get_if<uint64_t>(&v)) return static_cast<int64_t>(*p);
+    throw std::runtime_error("GGUF value is not an integer");
+}
+double GGUFValue::as_f64() const {
+    if (auto p = std::get_if<double>(&v)) return *p;
+    if (auto p = std::get_if<uint64_t>(&v)) return static_cast<double>(*p);
+    if (auto p = std::get_if<int64_t>(&v)) return static_cast<double>(*p);
+    throw std::runtime_error("GGUF value is not numeric");
+}
+const std::string& GGUFValue::as_str() const {
+    if (auto p = std::get_if<std::string>(&v)) return *p;
+    throw std::runtime_error("GGUF value is not a string");
+}
+const std::vector<GGUFValue>& GGUFValue::as_array() const {
+    if (auto p = std::get_if<std::vector<GGUFValue>>(&v)) return *p;
+    throw std::runtime_error("GGUF value is not an array");
+}
+std::string GGUFValue::to_string(size_t max_items) const {
+    std::ostringstream os;
+    std::visit(
+        [&](auto&& x) {
+            using T = std::decay_t<decltype(x)>;
+            if constexpr (std::is_same_v<T, std::string>) {
+                os << '"' << x << '"';
+            } else if constexpr (std::is_same_v<T, std::vector<GGUFValue>>) {
+                os << '[';
+                for (size_t i = 0; i < x.size() && i < max_items; ++i) os << (i ? ", " : "") << x[i].to_string();
+                if (x.size() > max_items) os << ", ... (" << x.size() << " items)";
+                os << ']';
+            } else if constexpr (std::is_same_v<T, bool>) {
+                os << (x ? "true" : "false");
+            } else {
+                os << x;
+            }
+        },
+        v);
+    return os.str();
+}
+
+// --------------------------------------------------------------------------
+// Parser
+// --------------------------------------------------------------------------
+namespace {
+class Cursor {
+public:
+    Cursor(const uint8_t* base, size_t size) : base_(base), size_(size) {}
+    template <typename T>
+    T read() {
+        need(sizeof(T));
+        T v;
+        std::memcpy(&v, base_ + pos_, sizeof(T));
+        pos_ += sizeof(T);
+        return v;
+    }
+    std::string read_string() {
+        const uint64_t n = read<uint64_t>();
+        if (n > (1ull << 30)) throw std::runtime_error("GGUF string too long (corrupt file?)");
+        need(static_cast<size_t>(n));
+        std::string s(reinterpret_cast<const char*>(base_ + pos_), static_cast<size_t>(n));
+        pos_ += static_cast<size_t>(n);
+        return s;
+    }
+    size_t pos() const { return pos_; }
+
+private:
+    void need(size_t n) const {
+        if (pos_ + n > size_) throw std::runtime_error("GGUF header truncated");
+    }
+    const uint8_t* base_;
+    size_t size_;
+    size_t pos_ = 0;
+};
+
+GGUFValue read_value(Cursor& c, GGUFValueType t, int depth = 0) {
+    if (depth > 4) throw std::runtime_error("GGUF arrays nested too deeply");
+    GGUFValue out;
+    out.type = t;
+    switch (t) {
+        case GGUFValueType::UINT8: out.v = static_cast<uint64_t>(c.read<uint8_t>()); break;
+        case GGUFValueType::INT8: out.v = static_cast<int64_t>(c.read<int8_t>()); break;
+        case GGUFValueType::UINT16: out.v = static_cast<uint64_t>(c.read<uint16_t>()); break;
+        case GGUFValueType::INT16: out.v = static_cast<int64_t>(c.read<int16_t>()); break;
+        case GGUFValueType::UINT32: out.v = static_cast<uint64_t>(c.read<uint32_t>()); break;
+        case GGUFValueType::INT32: out.v = static_cast<int64_t>(c.read<int32_t>()); break;
+        case GGUFValueType::FLOAT32: out.v = static_cast<double>(c.read<float>()); break;
+        case GGUFValueType::BOOL: out.v = c.read<uint8_t>() != 0; break;
+        case GGUFValueType::STRING: out.v = c.read_string(); break;
+        case GGUFValueType::UINT64: out.v = c.read<uint64_t>(); break;
+        case GGUFValueType::INT64: out.v = c.read<int64_t>(); break;
+        case GGUFValueType::FLOAT64: out.v = c.read<double>(); break;
+        case GGUFValueType::ARRAY: {
+            const auto et = static_cast<GGUFValueType>(c.read<uint32_t>());
+            const uint64_t n = c.read<uint64_t>();
+            if (n > (1ull << 26)) throw std::runtime_error("GGUF array too large");
+            std::vector<GGUFValue> items;
+            items.reserve(static_cast<size_t>(n));
+            for (uint64_t i = 0; i < n; ++i) items.push_back(read_value(c, et, depth + 1));
+            out.v = std::move(items);
+            break;
+        }
+        default: throw std::runtime_error("unknown GGUF value type " + std::to_string(static_cast<uint32_t>(t)));
+    }
+    return out;
+}
+}  // namespace
+
+GGUFFile::GGUFFile(const std::string& path) : file_(std::make_unique<MappedFile>(path)) {
+    Cursor c(file_->data(), file_->size());
+    const uint32_t magic = c.read<uint32_t>();
+    if (std::memcmp(&magic, "GGUF", 4) != 0) throw std::runtime_error(path + ": not a GGUF file");
+    version_ = c.read<uint32_t>();
+    if (version_ != 3) throw std::runtime_error(path + ": unsupported GGUF version " + std::to_string(version_));
+    const uint64_t n_tensors = c.read<uint64_t>();
+    const uint64_t n_kv = c.read<uint64_t>();
+    if (n_tensors > (1ull << 24) || n_kv > (1ull << 20)) throw std::runtime_error("GGUF counts implausible");
+
+    for (uint64_t i = 0; i < n_kv; ++i) {
+        std::string key = c.read_string();
+        const auto t = static_cast<GGUFValueType>(c.read<uint32_t>());
+        metadata_[key] = read_value(c, t);
+    }
+    if (has("general.alignment")) alignment_ = static_cast<size_t>(get("general.alignment").as_u64());
+    if (alignment_ == 0 || (alignment_ & (alignment_ - 1))) throw std::runtime_error("GGUF alignment not a power of 2");
+
+    struct Raw {
+        std::string name;
+        std::vector<int64_t> shape;
+        GGMLType type;
+        uint64_t offset;
+    };
+    std::vector<Raw> raws;
+    for (uint64_t i = 0; i < n_tensors; ++i) {
+        Raw r;
+        r.name = c.read_string();
+        const uint32_t n_dims = c.read<uint32_t>();
+        if (n_dims == 0 || n_dims > 4) throw std::runtime_error(r.name + ": bad n_dims");
+        std::vector<int64_t> ne(n_dims);
+        for (auto& d : ne) d = static_cast<int64_t>(c.read<uint64_t>());
+        r.shape.assign(ne.rbegin(), ne.rend());  // ggml ne[0] is fastest -> numpy last
+        r.type = static_cast<GGMLType>(c.read<uint32_t>());
+        r.offset = c.read<uint64_t>();
+        raws.push_back(std::move(r));
+    }
+    data_offset_ = c.pos() + (alignment_ - c.pos() % alignment_) % alignment_;
+
+    for (auto& r : raws) {
+        TensorView v;
+        v.name = r.name;
+        v.type = r.type;
+        v.shape = r.shape;
+        v.nbytes = type_nbytes(r.type, v.numel());
+        const size_t start = data_offset_ + static_cast<size_t>(r.offset);
+        if (r.offset % alignment_) throw std::runtime_error(r.name + ": misaligned tensor offset");
+        if (start + v.nbytes > file_->size()) throw std::runtime_error(r.name + ": tensor data past end of file");
+        v.data = file_->data() + start;
+        order_.push_back(r.name);
+        tensors_[r.name] = std::move(v);
+    }
+}
+
+const GGUFValue& GGUFFile::get(const std::string& key) const {
+    auto it = metadata_.find(key);
+    if (it == metadata_.end()) throw std::runtime_error("missing GGUF key " + key);
+    return it->second;
+}
+uint64_t GGUFFile::get_u64(const std::string& key, uint64_t fallback) const {
+    return has(key) ? get(key).as_u64() : fallback;
+}
+double GGUFFile::get_f64(const std::string& key, double fallback) const {
+    return has(key) ? get(key).as_f64() : fallback;
+}
+std::string GGUFFile::get_str(const std::string& key, const std::string& fallback) const {
+    return has(key) ? get(key).as_str() : fallback;
+}
+const TensorView& GGUFFile::tensor(const std::string& name) const {
+    auto it = tensors_.find(name);
+    if (it == tensors_.end()) throw std::runtime_error("missing tensor " + name);
+    return it->second;
+}
+std::map<std::string, size_t> GGUFFile::bytes_by_type() const {
+    std::map<std::string, size_t> out;
+    for (auto& [_, t] : tensors_) out[type_name(t.type)] += t.nbytes;
+    return out;
+}
+
+// --------------------------------------------------------------------------
+// Synthetic writer
+// --------------------------------------------------------------------------
+namespace {
+template <typename T>
+void put(std::vector<uint8_t>& b, T v) {
+    const auto* p = reinterpret_cast<const uint8_t*>(&v);
+    b.insert(b.end(), p, p + sizeof(T));
+}
+void put_str(std::vector<uint8_t>& b, const std::string& s) {
+    put<uint64_t>(b, s.size());
+    b.insert(b.end(), s.begin(), s.end());
+}
+void pad_to(std::vector<uint8_t>& b, size_t align) {
+    while (b.size() % align) b.push_back(0);
+}
+}  // namespace
+
+void write_synthetic_gguf(const std::string& path, const std::map<std::string, std::string>& str_meta,
+                          const std::map<std::string, uint32_t>& u32_meta,
+                          const std::vector<SyntheticTensor>& tensors) {
+    const size_t align = 32;
+    std::vector<std::vector<uint8_t>> blobs;
+    for (auto& t : tensors) {
+        std::vector<uint8_t> blob(type_nbytes(t.type, static_cast<int64_t>(t.values.size())));
+        switch (t.type) {
+            case GGMLType::F32: std::memcpy(blob.data(), t.values.data(), blob.size()); break;
+            case GGMLType::F16: {
+                auto* h = reinterpret_cast<uint16_t*>(blob.data());
+                for (size_t i = 0; i < t.values.size(); ++i) h[i] = fp32_to_fp16(t.values[i]);
+                break;
+            }
+            case GGMLType::Q8_0:
+                kernels::quantize_row_q8_0(t.values.data(), reinterpret_cast<BlockQ8_0*>(blob.data()),
+                                           static_cast<int64_t>(t.values.size()));
+                break;
+            case GGMLType::Q4_0:
+                kernels::quantize_row_q4_0(t.values.data(), reinterpret_cast<BlockQ4_0*>(blob.data()),
+                                           static_cast<int64_t>(t.values.size()));
+                break;
+        }
+        blobs.push_back(std::move(blob));
+    }
+    std::vector<uint8_t> h;
+    h.insert(h.end(), {'G', 'G', 'U', 'F'});
+    put<uint32_t>(h, 3);
+    put<uint64_t>(h, tensors.size());
+    put<uint64_t>(h, str_meta.size() + u32_meta.size() + 1);
+    put_str(h, "general.alignment");
+    put<uint32_t>(h, static_cast<uint32_t>(GGUFValueType::UINT32));
+    put<uint32_t>(h, static_cast<uint32_t>(align));
+    for (auto& [k, v] : str_meta) {
+        put_str(h, k);
+        put<uint32_t>(h, static_cast<uint32_t>(GGUFValueType::STRING));
+        put_str(h, v);
+    }
+    for (auto& [k, v] : u32_meta) {
+        put_str(h, k);
+        put<uint32_t>(h, static_cast<uint32_t>(GGUFValueType::UINT32));
+        put<uint32_t>(h, v);
+    }
+    uint64_t off = 0;
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        put_str(h, tensors[i].name);
+        put<uint32_t>(h, static_cast<uint32_t>(tensors[i].shape.size()));
+        for (auto it = tensors[i].shape.rbegin(); it != tensors[i].shape.rend(); ++it) put<uint64_t>(h, *it);
+        put<uint32_t>(h, static_cast<uint32_t>(tensors[i].type));
+        put<uint64_t>(h, off);
+        off += blobs[i].size() + (align - blobs[i].size() % align) % align;
+    }
+    pad_to(h, align);
+    for (auto& b : blobs) {
+        h.insert(h.end(), b.begin(), b.end());
+        pad_to(h, align);
+    }
+    std::ofstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("cannot write " + path);
+    f.write(reinterpret_cast<const char*>(h.data()), static_cast<std::streamsize>(h.size()));
+}
+
+}  // namespace prometheus
