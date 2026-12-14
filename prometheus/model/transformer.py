@@ -41,6 +41,48 @@ class CausalLMOutput:
     hidden_states: Optional[Tuple[torch.Tensor, ...]] = None
 
 
+def _chunk_ce_sum(hidden: torch.Tensor, weight: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    logits = F.linear(hidden.float(), weight.float())
+    return F.cross_entropy(logits, labels, ignore_index=-100, reduction="sum")
+
+
+class LMHead(nn.Linear):
+    """Untied output projection that can fuse the (chunked) cross-entropy.
+
+    ``head(h)`` returns logits like ``nn.Linear``.  ``head(h, labels=y,
+    chunk_size=c)`` returns the mean token loss without materialising the
+    ``[N, vocab]`` logits: rows are processed ``c`` at a time and each chunk is
+    recomputed in backward (activation checkpointing), so peak memory is
+    ``c x vocab`` fp32 logits + gradient instead of ``N x vocab``.  For the 60B
+    model at 8,192 tokens that is 9.3 GiB -> 2.3 GiB at c = 2,048, and 37 GiB ->
+    the same 2.3 GiB at 32k tokens.
+
+    Keeping this inside the module's ``forward`` matters under FSDP2: the
+    weight is all-gathered once for the call (and again for backward) instead
+    of being read as a sharded DTensor.
+    """
+
+    def forward(  # type: ignore[override]
+        self, hidden: torch.Tensor, labels: Optional[torch.Tensor] = None, chunk_size: Optional[int] = None
+    ) -> torch.Tensor:
+        if labels is None:
+            return F.linear(hidden, self.weight, self.bias)
+        from torch.utils.checkpoint import checkpoint
+
+        h = hidden.reshape(-1, hidden.shape[-1])
+        y = labels.reshape(-1)
+        step = int(chunk_size) if chunk_size else h.shape[0]
+        total = h.new_zeros((), dtype=torch.float32)
+        for start in range(0, h.shape[0], step):
+            hs, ys = h[start : start + step], y[start : start + step]
+            if torch.is_grad_enabled() and step < h.shape[0]:
+                total = total + checkpoint(_chunk_ce_sum, hs, self.weight, ys, use_reentrant=False)
+            else:
+                total = total + _chunk_ce_sum(hs, self.weight, ys)
+        count = (y != -100).sum().clamp_min(1)
+        return total / count
+
+
 class DenseMLP(nn.Module):
     """SwiGLU feed-forward network used by the first ``num_dense_layers`` blocks."""
 
@@ -161,7 +203,7 @@ class PrometheusForCausalLM(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.model = PrometheusModel(cfg)
-        self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
+        self.lm_head = LMHead(cfg.hidden_size, cfg.vocab_size, bias=False)
         if cfg.tie_word_embeddings:
             self.lm_head.weight = self.model.embed_tokens.weight
         self.apply(self._init_weights)
@@ -193,7 +235,10 @@ class PrometheusForCausalLM(nn.Module):
         use_sdpa: bool = True,
         output_hidden_states: bool = False,
         logits_to_keep: Optional[int] = None,
+        loss_chunk_size: Optional[int] = None,
     ) -> CausalLMOutput:
+        """``loss_chunk_size`` (with ``labels``): fused chunked cross-entropy;
+        the returned ``logits`` is then ``None`` (they are never materialised)."""
         hidden, aux, all_hidden = self.model(
             input_ids=input_ids,
             position_ids=position_ids,
@@ -202,13 +247,21 @@ class PrometheusForCausalLM(nn.Module):
             use_sdpa=use_sdpa,
             output_hidden_states=output_hidden_states,
         )
+        z_loss = aux.get("z_loss")
+        if labels is not None and loss_chunk_size and logits_to_keep is None:
+            loss = self.lm_head(hidden[:, :-1], labels=labels[:, 1:], chunk_size=loss_chunk_size)
+            if z_loss is not None:
+                loss = loss + z_loss
+            self.last_aux = {k: (v.detach() if torch.is_tensor(v) else v) for k, v in aux.items()}
+            return CausalLMOutput(
+                logits=None, loss=loss, z_loss=z_loss, aux=aux, past_key_values=cache, hidden_states=all_hidden
+            )
         if logits_to_keep is not None:
             hidden_lm = hidden[:, -logits_to_keep:]
         else:
             hidden_lm = hidden
         logits = self.lm_head(hidden_lm.float())
         loss = None
-        z_loss = aux.get("z_loss")
         if labels is not None:
             shift_logits = logits[:, :-1] if logits_to_keep is None else logits
             shift_labels = labels[:, 1:] if logits_to_keep is None else labels[:, -logits_to_keep:]

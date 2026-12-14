@@ -517,6 +517,7 @@ def estimate_rank_memory(
     seq_len: Optional[int] = None,
     master_bits: float = 32.0,
     rollout_kv: bool = False,
+    loss_chunk_size: Optional[int] = None,
 ) -> Dict[str, float]:
     """Per-rank GiB for the layout ``parallelize_model`` actually builds.
 
@@ -531,7 +532,9 @@ def estimate_rank_memory(
       LM head.
     * ``activations``: ~8 hidden-sized bf16 tensors per layer kept for
       backward with selective checkpointing (an estimate, not a measurement).
-    * ``logits``: fp32 logits + their gradient, ``batch * seq * vocab * 8`` B.
+    * ``logits``: fp32 logits + their gradient, ``rows * vocab * 8`` B, where
+      rows = ``batch * seq``, or ``loss_chunk_size`` with the fused chunked
+      cross-entropy of ``LMHead``.
     * ``kv_cache``: only with ``rollout_kv=True`` (generation during RLVR).
     """
     seq_len = seq_len or plan.config.seq_len
@@ -556,7 +559,8 @@ def estimate_rank_memory(
     unsharded_peak = 2 * largest_unit * weight_bits / 8 / GIB
 
     act_bytes = (n_layers / pp) * batch * seq_len * cfg.hidden_size * 2 * 8 / GIB
-    logits = batch * seq_len * cfg.vocab_size * 4 * 2 / GIB
+    rows = batch * seq_len if not loss_chunk_size else min(batch * seq_len, loss_chunk_size)
+    logits = rows * cfg.vocab_size * 4 * 2 / GIB
     kv = cfg.kv_cache_bytes(batch, seq_len, kv_bits=kv_bits) / GIB if rollout_kv else 0.0
     parts = {
         "weights_gib": weights,

@@ -6,7 +6,7 @@
 //   prometheus-run generate model.gguf --tokens 1,2,3 --n 16
 //   prometheus-run selftest [--dir DIR]
 //   prometheus-run bench-kernels [--mb 256]
-//   prometheus-run bench    model.gguf [--n 64] [--expert-cache-mb N] [--cuda-experts]
+//   prometheus-run bench    model.gguf [--n 64] [--expert-cache-mb N] [--cuda-experts] [--admit always|second]
 //   prometheus-run bench-cuda [--mb 256]
 //
 // Every number printed by `bench*` is measured on the executing machine at run
@@ -86,6 +86,9 @@ EngineOptions engine_options(const Args& a) {
     o.quantize_activations = !a.flag("exact");
     o.expert_cache_bytes = static_cast<size_t>(a.num("expert-cache-mb", 0) * 1024 * 1024);
     o.cuda_experts = a.flag("cuda-experts");
+    const std::string admit = a.get("admit", "always");
+    if (admit != "always" && admit != "second") throw std::invalid_argument("--admit must be 'always' or 'second'");
+    o.cache_admission = admit == "second" ? Admission::SecondTouch : Admission::Always;
     o.max_tokens = static_cast<int64_t>(a.num("max-tokens", 4096));
     o.n_threads = static_cast<int>(a.num("threads", 0));
     o.record_routing = a.flag("trace");
@@ -96,7 +99,9 @@ void print_offload(std::ostream& os, const Engine& e) {
     if (!e.expert_cache()) return;
     const auto& s = e.expert_cache()->stats();
     os << "expert cache [" << e.expert_cache()->backend().name() << "]: hits=" << s.hits << " misses=" << s.misses
-       << " evictions=" << s.evictions << " bypass=" << s.bypasses << " hit_rate=" << std::fixed
+       << " evictions=" << s.evictions << " bypass=" << s.bypasses << " deferred=" << s.deferred
+       << " admit=" << (e.expert_cache()->admission() == Admission::SecondTouch ? "second" : "always")
+       << " hit_rate=" << std::fixed
        << std::setprecision(3) << s.hit_rate() << " uploaded=" << std::setprecision(2) << mib(s.bytes_uploaded)
        << " MiB resident=" << e.expert_cache()->resident() << "\n";
 }
@@ -375,7 +380,7 @@ void usage() {
                  "  generate model.gguf --tokens 1,2,3 --n 16\n"
                  "  selftest [--dir DIR]\n"
                  "  bench-kernels [--mb 256] [--iters 10]\n"
-                 "  bench    model.gguf [--n 64] [--expert-cache-mb N] [--cuda-experts]\n"
+                 "  bench    model.gguf [--n 64] [--expert-cache-mb N] [--cuda-experts] [--admit always|second]\n"
                  "  bench-cuda [--mb 256]\n";
 }
 

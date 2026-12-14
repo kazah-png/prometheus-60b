@@ -146,8 +146,37 @@ engine. Today attention runs on the CPU, so it would be slower.
 
 Uploading every miss over PCIe (407 MB / 12.8 GB/s ≈ 32 ms) costs more than
 computing it on the CPU. On small-VRAM cards the cache is therefore only worth
-it for experts with temporal locality. Two improvements are planned: an
-admission policy (cache on the second touch) and computing misses on the CPU.
+it for experts with temporal locality.
+
+### Admission policy (`--admit always|second`)
+
+| policy | miss behaviour |
+|---|---|
+| `always` (default) | every miss uploads the expert and evicts LRU entries |
+| `second` | The first miss only records the expert's key in a bounded "ghost" list, sized at twice the number of experts that fit in the budget plus 16. The expert runs on the CPU from the mmap. A second miss while the key is still remembered admits it. |
+
+One-off experts therefore never evict experts that are being reused, and PCIe
+bandwidth is spent only on experts with demonstrated temporal locality. The
+choice of policy never changes the logits: `test_synthetic_model` checks
+bit-exact equality.
+
+Measured on the debug model (128 decode steps, `--cuda-experts`). The counters
+are deterministic:
+
+| cache budget | policy | PCIe uploads | evictions | CPU-served first touches | hit rate |
+|---|---|---:|---:|---:|---:|
+| 8 MiB (≪ working set) | always | 400.1 MiB | 1,653 | 0 | 34.1 % |
+| 8 MiB | **second** | **180.6 MiB** | **728** | 799 | **39.1 %** |
+| 32 MiB (working set fits) | always | 27.8 MiB | 0 | 0 | 95.4 % |
+| 32 MiB | second | 26.8 MiB | 0 | 117 | 91.0 % |
+
+- **Use `second`** when the VRAM cache is much smaller than the experts'
+  working set. This is the 60B-on-8 GB case, where about 5 % of experts fit.
+- **Use `always`** when the working set fits, because `second` then only adds
+  a warm-up of CPU-served first touches.
+- On the debug model, tokens/s varied between 88 and 137 under both policies,
+  because kernel-launch overhead and background load dominate at that size.
+  No throughput gain is claimed from these runs.
 
 ### Host RAM
 

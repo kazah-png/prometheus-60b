@@ -99,3 +99,33 @@ def test_cluster_yaml_collapses_to_single_process(tmp_path):
     args.out_dir, args.ckpt_every, args.dtype = str(tmp_path / "cluster"), 0, "float32"
     hist = train(args)
     assert (args.dp_shard, args.ep) == (1, 1) and len(hist) == 2
+
+
+@pytest.mark.parametrize("chunk", [7, 32, 10_000])
+def test_chunked_cross_entropy_matches_full_logits(chunk):
+    """Fused chunked CE == materialised logits CE (loss and every gradient)."""
+    cfg = tiny_config()
+    torch.manual_seed(0)
+    ref = PrometheusForCausalLM(cfg).train()
+    torch.manual_seed(0)
+    fused = PrometheusForCausalLM(cfg).train()
+    ids = torch.randint(0, cfg.vocab_size, (2, 40), generator=torch.Generator().manual_seed(3))
+    labels = ids.clone()
+    labels[0, 5:9] = -100  # masked targets must be excluded from sum and count
+    labels[1, 30:] = -100
+    out_ref = ref(ids, labels=labels)
+    out_fused = fused(ids, labels=labels, loss_chunk_size=chunk)
+    assert out_fused.logits is None  # never materialised
+    assert out_fused.loss.item() == pytest.approx(out_ref.loss.item(), rel=1e-6, abs=1e-6)
+    out_ref.loss.backward()
+    out_fused.loss.backward()
+    for (n, p), (_, q) in zip(ref.named_parameters(), fused.named_parameters()):
+        if p.grad is not None:
+            assert torch.allclose(p.grad, q.grad, atol=1e-6, rtol=1e-5), n
+
+
+def test_chunked_loss_in_training_loop(tmp_path):
+    a = train(_args(tmp_path / "a", steps=3))
+    b = train(_args(tmp_path / "b", steps=3, loss_chunk_size=50))
+    for x, y in zip(a, b):
+        assert y["loss"] == pytest.approx(x["loss"], rel=1e-4)

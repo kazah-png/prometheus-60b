@@ -23,8 +23,9 @@ void HostStagingBackend::upload(uint8_t* dst, const uint8_t* src, size_t bytes) 
 // --------------------------------------------------------------------------
 // LRU expert cache
 // --------------------------------------------------------------------------
-ExpertCache::ExpertCache(size_t budget_bytes, std::unique_ptr<MemoryBackend> backend)
-    : budget_(budget_bytes), backend_(std::move(backend)) {
+ExpertCache::ExpertCache(size_t budget_bytes, std::unique_ptr<MemoryBackend> backend, Admission admission,
+                         size_t ghost_capacity)
+    : budget_(budget_bytes), backend_(std::move(backend)), admission_(admission), ghost_capacity_(ghost_capacity) {
     if (!backend_) backend_ = std::make_unique<HostStagingBackend>();
 }
 
@@ -43,6 +44,23 @@ void ExpertCache::evict_one() {
     ++stats_.evictions;
 }
 
+bool ExpertCache::ghost_touch(uint64_t key, size_t expert_bytes) {
+    auto it = ghost_map_.find(key);
+    if (it != ghost_map_.end()) {
+        ghost_.erase(it->second);
+        ghost_map_.erase(it);
+        return true;
+    }
+    if (ghost_capacity_ == 0) ghost_capacity_ = 2 * std::max<size_t>(1, budget_ / std::max<size_t>(1, expert_bytes)) + 16;
+    ghost_.push_front(key);
+    ghost_map_[key] = ghost_.begin();
+    while (ghost_map_.size() > ghost_capacity_) {
+        ghost_map_.erase(ghost_.back());
+        ghost_.pop_back();
+    }
+    return false;
+}
+
 ExpertSlices ExpertCache::acquire(int layer, int expert, const ExpertSlices& host) {
     const uint64_t key = key_of(layer, expert);
     auto it = map_.find(key);
@@ -55,6 +73,10 @@ ExpertSlices ExpertCache::acquire(int layer, int expert, const ExpertSlices& hos
     const size_t need = host.bytes();
     if (need > budget_) {
         ++stats_.bypasses;  // cache disabled or expert too large: stream from host
+        return host;
+    }
+    if (admission_ == Admission::SecondTouch && !ghost_touch(key, need)) {
+        ++stats_.deferred;  // first touch: serve from host, remember the key only
         return host;
     }
     while (used_ + need > budget_ && !lru_.empty()) evict_one();

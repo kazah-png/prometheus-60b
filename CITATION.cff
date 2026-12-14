@@ -18,8 +18,8 @@ authors:
   - alias: "kazah-png"
 repository-code: "https://github.com/kazah-png/prometheus-60b"
 url: "https://github.com/kazah-png/prometheus-60b"
-version: 0.1.0
-date-released: "2026-12-11"
+version: 0.2.0
+date-released: "2026-12-14"
 license: Apache-2.0
 keywords:
   - mixture-of-experts

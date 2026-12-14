@@ -48,6 +48,7 @@ struct EngineOptions {
     bool quantize_activations = true;  // Q8_0 activations + integer SIMD dots for quantised weights
     size_t expert_cache_bytes = 0;     // 0 = stream routed experts straight from the mmap
     bool cuda_experts = false;         // LRU expert cache in VRAM + expert FFNs on the GPU
+    Admission cache_admission = Admission::Always;  // SecondTouch: first miss runs on the CPU
     int64_t max_tokens = 4096;
     int n_threads = 0;
     bool record_routing = false;

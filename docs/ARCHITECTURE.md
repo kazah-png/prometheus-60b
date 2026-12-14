@@ -225,23 +225,36 @@ with an explicit error.
 ### 6.2 Per-rank memory for the 60B model (derived, not measured)
 
 These figures come from `estimate_rank_memory`, with seq 8,192, micro-batch 1,
-fp32 master weights, gradients and optimizer state, bf16 gathers, and
-selective checkpointing. Values are GiB per rank.
+fp32 master weights, gradients and optimizer state, bf16 gathers, selective
+checkpointing, and the fused chunked cross-entropy (`loss_chunk_size: 2048`,
+the default in `training_fsdp_ep.yaml`). Values are GiB per rank. The last
+column shows the total with materialised logits (9.3 GiB instead of 2.3 GiB).
 
-| ranks (dp × ep) | weights | grads | Muon | AdamW | gather peak | activations | logits | **total** |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 8 (1 × 8) | 28.2 | 28.2 | 27.6 | 1.2 | 2.3 | 24.0 | 9.3 | **120.7** |
-| 16 (2 × 8) | 14.1 | 14.1 | 13.8 | 0.6 | 2.3 | 24.0 | 9.3 | **78.1** |
-| 32 (4 × 8) | 7.0 | 7.0 | 6.9 | 0.3 | 2.3 | 24.0 | 9.3 | **56.9** |
-| 64 (8 × 8) | 3.5 | 3.5 | 3.4 | 0.2 | 2.3 | 24.0 | 9.3 | **46.2** |
+| ranks (dp × ep) | weights | grads | Muon | AdamW | gather peak | activations | logits | **total** | without chunked CE |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8 (1 × 8) | 28.2 | 28.2 | 27.6 | 1.2 | 2.3 | 24.0 | 2.3 | **113.7** | 120.7 |
+| 16 (2 × 8) | 14.1 | 14.1 | 13.8 | 0.6 | 2.3 | 24.0 | 2.3 | **71.2** | 78.1 |
+| 32 (4 × 8) | 7.0 | 7.0 | 6.9 | 0.3 | 2.3 | 24.0 | 2.3 | **49.9** | 56.9 |
+| 64 (8 × 8) | 3.5 | 3.5 | 3.4 | 0.2 | 2.3 | 24.0 | 2.3 | **39.3** | 46.2 |
 
 Consequences:
 
 - One 8 × 80 GB node **cannot** fully pre-train the 60B model in this layout.
-- 32–64 GPUs leave headroom for activations.
-- At 32k context the activation and logits terms grow to 96 + 37 GiB per rank.
-  The context-extension stage therefore needs context/sequence parallelism and
-  chunked cross-entropy, and neither is implemented.
+- 16 × 80 GB fits with ~9 GiB of headroom; 32–64 GPUs leave ample room.
+- At 32k context the activation term alone grows to 96 GiB per rank (111 GiB
+  total at 64 ranks). Chunked cross-entropy already keeps logits at 2.3 GiB,
+  but the context-extension stage still needs context/sequence parallelism,
+  which is not implemented.
+
+**Fused chunked cross-entropy.** `LMHead` computes the loss `loss_chunk_size`
+rows at a time and recomputes each chunk in backward, so the `[tokens, vocab]`
+logits are never materialised. Loss and gradients match the materialised
+version (`tests/test_pretrain.py`), including under FSDP2 × EP with selective
+checkpointing (`tests/test_distributed_multiproc.py`).
+
+- **Measured** on the debug model (vocab 32k, 4 × 4,096 tokens,
+  forward + backward on CPU): peak process commit went from 24.8 GB to
+  17.5 GB with `loss_chunk_size=1024`, with the same loss to 1e-6.
 
 ### 6.3 The loop (`prometheus/training/pretrain.py`)
 

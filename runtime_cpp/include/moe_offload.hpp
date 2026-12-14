@@ -55,11 +55,22 @@ public:
 // Returns nullptr when no usable CUDA driver/NVRTC/device is present.
 std::unique_ptr<MemoryBackend> make_cuda_backend();
 
+// When a missed expert is copied into the cache.
+//   Always      : every miss uploads (classic LRU).
+//   SecondTouch : the first miss of an expert only records its key in a
+//                 bounded "ghost" list and is served from host memory (the
+//                 engine then runs it on the CPU); a second miss while the key
+//                 is still in the ghost list admits it.  One-off experts can
+//                 no longer evict experts that are actually being reused, and
+//                 PCIe traffic is spent only on experts with temporal locality.
+enum class Admission { Always, SecondTouch };
+
 struct OffloadStats {
     uint64_t hits = 0;
     uint64_t misses = 0;
     uint64_t evictions = 0;
     uint64_t bypasses = 0;  // expert larger than the whole budget -> served from host
+    uint64_t deferred = 0;  // first-touch misses served from host (SecondTouch admission)
     uint64_t bytes_uploaded = 0;
     double hit_rate() const {
         const uint64_t n = hits + misses;
@@ -69,7 +80,10 @@ struct OffloadStats {
 
 class ExpertCache {
 public:
-    ExpertCache(size_t budget_bytes, std::unique_ptr<MemoryBackend> backend);
+    // ghost_capacity = number of remembered first-touch keys; 0 = automatic
+    // (twice the number of experts that fit in the budget, plus 16).
+    ExpertCache(size_t budget_bytes, std::unique_ptr<MemoryBackend> backend,
+                Admission admission = Admission::Always, size_t ghost_capacity = 0);
     ~ExpertCache();
     ExpertCache(const ExpertCache&) = delete;
     ExpertCache& operator=(const ExpertCache&) = delete;
@@ -83,6 +97,8 @@ public:
     size_t budget() const { return budget_; }
     size_t used_bytes() const { return used_; }
     size_t resident() const { return map_.size(); }
+    Admission admission() const { return admission_; }
+    size_t ghost_size() const { return ghost_map_.size(); }
     const MemoryBackend& backend() const { return *backend_; }
 
 private:
@@ -96,12 +112,19 @@ private:
         return (static_cast<uint64_t>(static_cast<uint32_t>(layer)) << 32) | static_cast<uint32_t>(expert);
     }
     void evict_one();
+    // Returns true (and forgets the key) if `key` was seen recently; otherwise
+    // remembers it, evicting the oldest ghost when over capacity.
+    bool ghost_touch(uint64_t key, size_t expert_bytes);
 
     size_t budget_;
     size_t used_ = 0;
     std::unique_ptr<MemoryBackend> backend_;
+    Admission admission_;
+    size_t ghost_capacity_;
     std::list<Entry> lru_;  // front = most recently used
     std::unordered_map<uint64_t, std::list<Entry>::iterator> map_;
+    std::list<uint64_t> ghost_;  // front = most recently seen first-touch key
+    std::unordered_map<uint64_t, std::list<uint64_t>::iterator> ghost_map_;
     OffloadStats stats_;
 };
 

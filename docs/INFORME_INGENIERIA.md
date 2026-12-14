@@ -1,4 +1,4 @@
-# Informe de ingeniería: PROMETHEUS-60B v0.1.0
+# Informe de ingeniería: PROMETHEUS-60B v0.1.0 → v0.2.0
 
 Fecha: 2026-12-11. Máquina de desarrollo: Windows 11, Intel i5-12400F (6C/12T,
 AVX2/FMA/F16C, sin AVX-512), 32 GB de RAM, NVIDIA RTX 4060 de 8 GB (sm_89,
@@ -108,7 +108,7 @@ comprobaciones de C++ y 31 tests de Rust, todos en verde.
 | C++ `prometheus-tests` | 187 comprobaciones, 0 fallos (con GPU) |
 | CTest | 3/3 |
 | Rust: fmt, clippy `-D warnings`, test | limpio; 27 + 4 tests |
-| GitHub Actions (Ubuntu + Windows) | todo en verde. C++ con GCC, Clang y MSVC más CTest, y compilación cruzada para aarch64 (NEON). pytest: 182 pasados y 1 saltado (CUDA; los runners no tienen GPU) en ambos sistemas. Rust: fmt, clippy y 27 + 4 tests en ambos |
+| GitHub Actions (Ubuntu + Windows) | todo en verde. C++ con GCC, Clang y MSVC más CTest, y compilación cruzada para aarch64 (NEON). pytest: 182 pasados y 1 saltado en v0.1.0; 186 pasados y 1 saltado en v0.2.0 (CUDA; los runners no tienen GPU) en ambos sistemas. Rust: fmt, clippy y 27 + 4 tests en ambos |
 
 Equivalencia distribuida: procesos gloo reales en CPU, comparados con una
 referencia de un solo proceso.
@@ -164,3 +164,49 @@ Aprendizaje (medido, CPU):
    un solo nodo.
 5. Validación con NCCL en un nodo multi-GPU, comparando las cifras derivadas
    con mediciones reales.
+
+## 8. Actualización v0.2.0 (2026-12-14)
+
+Se completan dos puntos del roadmap. Los dos se han medido en la máquina de
+desarrollo.
+
+**Entropía cruzada por bloques con recomputación** (`LMHead`,
+`loss_chunk_size`):
+
+- Los logits `[tokens, vocab]` no llegan a materializarse.
+- Pérdida y gradientes coinciden con la versión completa, también con
+  FSDP2 × EP y checkpointing selectivo: la curva de pérdida del caso 2×2 es
+  idéntica a la de antes hasta el cuarto decimal.
+- Medido en el modelo debug (4 × 4.096 tokens, CPU): el pico de memoria baja
+  de 24,8 a 17,5 GB.
+- Derivado para el 60B con bloques de 2.048: los logits pasan de 9,3 a
+  2,3 GiB por rank, así que el plan de 16 × H100 baja de 78,1 a 71,2 GiB y
+  ahora cabe con margen. Con 32k tokens siguen haciendo falta 111 GiB por
+  rank por las activaciones, de modo que el paralelismo de contexto sigue
+  pendiente.
+
+**Admisión "second-touch" en la caché de expertos** (`--admit second`):
+
+- El primer fallo se calcula en la CPU y solo se anota la clave en una lista
+  fantasma acotada. El segundo fallo admite el experto en la caché.
+- Medido en el modelo debug con 8 MiB de caché en VRAM (contadores
+  deterministas):
+
+| | always | second |
+|---|---:|---:|
+| subidas por PCIe | 400,1 MiB | 180,6 MiB |
+| expulsiones | 1.653 | 728 |
+| tasa de aciertos | 34,1 % | 39,1 % |
+
+- Con 32 MiB, donde todo cabe, solo añade un calentamiento: 117 ejecuciones
+  en CPU y la tasa de aciertos pasa del 95,4 % al 91,0 %.
+- Los tok/s del modelo debug oscilan entre 88 y 137 con ambas políticas, por
+  la sobrecarga de lanzamiento y la carga de fondo. No se afirma ninguna
+  mejora de velocidad.
+- Los logits son idénticos bit a bit con las dos políticas.
+
+**Verificación**:
+
+- C++: 206 comprobaciones, 0 fallos (antes 187).
+- Python: suite completa en verde, con 4 tests nuevos de entropía cruzada por
+  bloques y el caso multiproceso 2×2 ejecutándola.

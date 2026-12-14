@@ -118,9 +118,10 @@ Engine::Engine(const GGUFFile& file, EngineOptions opts)
         if (opts_.expert_cache_bytes == 0) throw std::invalid_argument("cuda_experts requires expert_cache_bytes > 0");
         auto backend = make_cuda_backend();
         if (!backend) throw std::runtime_error("cuda_experts requested but CUDA is unavailable: " + cuda_info().reason);
-        cache_ = std::make_unique<ExpertCache>(opts_.expert_cache_bytes, std::move(backend));
+        cache_ = std::make_unique<ExpertCache>(opts_.expert_cache_bytes, std::move(backend), opts_.cache_admission);
     } else if (opts_.expert_cache_bytes > 0) {
-        cache_ = std::make_unique<ExpertCache>(opts_.expert_cache_bytes, std::make_unique<HostStagingBackend>());
+        cache_ = std::make_unique<ExpertCache>(opts_.expert_cache_bytes, std::make_unique<HostStagingBackend>(),
+                                               opts_.cache_admission);
     }
 }
 

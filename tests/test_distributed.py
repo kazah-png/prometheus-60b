@@ -124,6 +124,10 @@ def test_memory_estimate_scales_with_world_size(cfg_60b):
     assert p64.shard_parameters(cfg_60b.total_parameters()) == cfg_60b.total_parameters() // 64
     # the separately wrapped LM head (151,936 x 4096) is the largest FSDP unit
     assert m64["unsharded_peak_gib"] == pytest.approx(2 * 151_936 * 4096 * 2 / 1024**3)
+    # fused chunked cross-entropy bounds the logits term by the chunk, not the sequence
+    assert m64["logits_gib"] == pytest.approx(8192 * 151_936 * 8 / 1024**3)
+    chunked = estimate_rank_memory(cfg_60b, p64, seq_len=32768, loss_chunk_size=2048)
+    assert chunked["logits_gib"] == pytest.approx(2048 * 151_936 * 8 / 1024**3)
 
 
 def test_memory_estimate_is_additive(cfg_60b):

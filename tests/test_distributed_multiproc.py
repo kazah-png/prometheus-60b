@@ -194,6 +194,7 @@ def _loop_worker(rank, world, dp, ep, dtype, ckpt, init_file, out_dir, q):
             model_config="tiny", steps=12, seq_len=64, micro_batch_size=2, grad_accum_steps=2, warmup_steps=2,
             out_dir=out_dir, dp_shard=dp, ep=ep, log_every=100, quiet=True, synthetic_docs=128, dtype=dtype,
             activation_checkpointing=ckpt, checkpoint_layers=[1, 2],
+            loss_chunk_size=24 if ckpt == "selective" else 0,  # fused CE under FSDP2 + EP
         )
         hist = train(args)
         q.put({"rank": rank, "ok": True, "losses": [h["loss"] for h in hist], "dev": [h["load_deviation"] for h in hist]})
@@ -207,7 +208,7 @@ def _loop_worker(rank, world, dp, ep, dtype, ckpt, init_file, out_dir, q):
     [
         (1, 2, "float32", "none"),  # pure expert parallelism
         (2, 1, "bfloat16", "none"),  # FSDP2 MixedPrecisionPolicy (bf16 gather, fp32 reduce)
-        (2, 2, "float32", "selective"),  # all-to-all re-executed inside recomputed MoE layers
+        (2, 2, "float32", "selective"),  # recomputed all-to-all + chunked cross-entropy
     ],
 )
 def test_pretrain_loop_distributed(tmp_path, dp, ep, dtype, ckpt):

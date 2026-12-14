@@ -160,19 +160,19 @@ flowchart TB
 ### 4.1 Training (derived from `estimate_rank_memory`, layout as executed)
 
 The setting is seq 8,192 and micro-batch 1, with fp32 master weights, gradients
-and optimizer state, bf16 gathers, selective checkpointing and logits included.
-Figures are GiB per GPU.
+and optimizer state, bf16 gathers, selective checkpointing, and fused chunked
+cross-entropy (`loss_chunk_size: 2048`). Figures are GiB per GPU.
 
 | cluster | mesh dp × ep | GiB / GPU | verdict |
 |---|---|---:|---|
-| 8 × H100 80 GB (1 node) | 1 × 8 | 120.7 | **does not fit**: full-parameter pre-training or GRPO of the 60B needs more GPUs (or optimizer offload, not implemented) |
-| 16 × H100 80 GB | 2 × 8 | 78.1 | borderline, no headroom |
-| 32 × H100 80 GB | 4 × 8 | 56.9 | fits |
-| 64 × H100 80 GB (default `training_fsdp_ep.yaml`) | 8 × 8 | 46.2 | fits; 39 experts per EP rank |
+| 8 × H100 80 GB (1 node) | 1 × 8 | 113.7 | **does not fit**: full-parameter pre-training or GRPO of the 60B needs more GPUs (or optimizer offload, not implemented) |
+| 16 × H100 80 GB | 2 × 8 | 71.2 | fits, ~9 GiB of headroom |
+| 32 × H100 80 GB | 4 × 8 | 49.9 | fits |
+| 64 × H100 80 GB (default `training_fsdp_ep.yaml`) | 8 × 8 | 39.3 | fits; 39 experts per EP rank |
 
-Context extension to 32k+ makes the activations and logits alone 133 GiB per
-GPU. It needs context parallelism and chunked cross-entropy, and neither is
-implemented. The development configurations train on a laptop-class CPU: tiny
+Without chunked cross-entropy, each row would need another 7 GiB of logits.
+Context extension to 32k+ still needs context parallelism, which is not
+implemented: activations alone reach 96 GiB per GPU. The development configurations train on a laptop-class CPU: tiny
 (0.82M) in seconds and debug (139.5M) at about 100–120 tokens/s (measured,
 i5-12400F).
 
@@ -259,6 +259,7 @@ python scripts/export_gguf.py --preset debug --type q4_0 --out build/debug_q4_0.
 build/prometheus-run inspect  build/debug_q4_0.gguf --vram-mb 8192 --ctx 32768
 build/prometheus-run generate build/debug_q4_0.gguf --tokens 1,2,3 --n 32
 build/prometheus-run bench    build/debug_q4_0.gguf --n 128 --cuda-experts --expert-cache-mb 64
+build/prometheus-run bench    build/debug_q4_0.gguf --n 128 --cuda-experts --expert-cache-mb 8 --admit second
 build/prometheus-run selftest
 
 # agent: parse a token stream, map a repo, run a tool, verify, or drive an episode
@@ -294,11 +295,11 @@ RTX 4060 8 GB, 32 GB RAM).
 | suite | result |
 |---|---|
 | `scripts/verify_60b_math.py` | PASS: 60,465,563,664 total / 3,510,061,072 active; three counts agree |
-| `pytest tests` (183 tests, including CUDA and multi-process) | 183 passed |
-| C++ unit tests (`prometheus-tests`) | 187 checks, 0 failures (GPU tests included) |
+| `pytest tests` (187 tests, including CUDA and multi-process) | 187 passed |
+| C++ unit tests (`prometheus-tests`) | 206 checks, 0 failures (GPU tests included) |
 | CTest | 3 / 3 |
 | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` | clean; 27 unit + 4 integration tests |
-| GitHub Actions (Ubuntu + Windows runners) | all green. `ci-cpp`: GCC, Clang and MSVC builds with CTest, plus an aarch64 (NEON) cross-compile. `ci-python`: 182 passed and 1 skipped (the CUDA test; runners have no GPU) on both OSes. `ci-rust`: fmt, clippy and 27 + 4 tests on both OSes |
+| GitHub Actions (Ubuntu + Windows runners) | all green. `ci-cpp`: GCC, Clang and MSVC builds with CTest, plus an aarch64 (NEON) cross-compile. `ci-python`: 186 passed and 1 skipped (the CUDA test; runners have no GPU) on both OSes. `ci-rust`: fmt, clippy and 27 + 4 tests on both OSes |
 
 Selected measurements. Each one is reproducible with the referenced test or
 command.
@@ -314,6 +315,8 @@ command.
 | GPU Q4_0 GEMV, RTX 4060 | 228–235 GB/s (first kernel version: 31.6 GB/s) |
 | CPU Q4_0 GEMV, i5-12400F | 22.6–23.4 GB/s |
 | debug model decode (139.5M, Q4_0, 128 steps) | CPU 113–209 tok/s (range spans background load); GPU experts with a 64 MiB LRU: 182–191 tok/s at a 95 % hit rate |
+| expert-cache admission, 8 MiB VRAM cache (debug model, 128 steps) | `--admit second` vs `always`: PCIe uploads 400.1 → 180.6 MiB, evictions 1,653 → 728, hit rate 34.1 % → 39.1 % (deterministic counters) |
+| fused chunked cross-entropy (debug model, 4 × 4,096 tokens, CPU) | peak memory 24.8 → 17.5 GB, same loss to 1e-6 |
 | agent episode | patches a failing crate, `cargo test` passes inside the sandbox, verifier reward 1.0 |
 
 ## 7. Limitations and roadmap
@@ -338,12 +341,14 @@ Next steps, in priority order:
 
 1. GPU-resident attention, shared experts and KV cache in the runtime
    (the planner already sizes them).
-2. A miss policy for the expert cache: compute misses on the CPU and admit an
-   expert on its second touch.
-3. Context parallelism plus chunked cross-entropy for the 262k extension stage.
-4. Optimizer-state CPU offload so a single 8-GPU node can fine-tune.
-5. NCCL validation on a multi-GPU node, recording measured tokens/s and memory
+2. Context parallelism for the 262k extension stage. Chunked cross-entropy is
+   already done (v0.2.0).
+3. Optimizer-state CPU offload so a single 8-GPU node can fine-tune.
+4. NCCL validation on a multi-GPU node, recording measured tokens/s and memory
    alongside the derived estimates.
+
+Done in v0.2.0: second-touch admission for the expert cache (`--admit second`)
+and the fused chunked cross-entropy (`loss_chunk_size`).
 
 ## 8. Documentation, citation and licence
 

@@ -8,6 +8,32 @@ All notable changes to this project are documented here. The format follows
 
 Nothing yet.
 
+## [0.2.0] - 2026-12-14
+
+### Added
+- **Fused chunked cross-entropy** (`LMHead`, `loss_chunk_size`). The loss is
+  computed chunk by chunk with per-chunk recomputation, so the
+  `[tokens, vocab]` logits are never materialised.
+  - Loss and gradients match the materialised version, including under
+    FSDP2 × EP with selective checkpointing.
+  - Measured on the debug model (4 × 4,096 tokens, CPU): peak memory went
+    from 24.8 to 17.5 GB.
+  - `training_fsdp_ep.yaml` now uses 2,048. `estimate_rank_memory` accounts
+    for it, which brings the 16 × 80 GB plan down from 78.1 to 71.2 GiB per
+    rank.
+- **Second-touch admission for the expert cache**
+  (`Admission::SecondTouch`, `--admit second`). A first miss runs on the CPU
+  and only records the key in a bounded ghost list; a second miss admits the
+  expert.
+  - Measured on the debug model with an 8 MiB VRAM cache: PCIe uploads went
+    from 400.1 to 180.6 MiB, evictions from 1,653 to 728, and the hit rate
+    from 34.1 % to 39.1 %.
+  - Logits stay bit-identical under either policy.
+- `deferred` and `admit` fields in the runtime's expert-cache statistics.
+
+### Changed
+- The version is now 0.2.0 everywhere (Python, CMake, Cargo, CITATION).
+
 ## [0.1.0] - 2026-12-11
 
 First public cut. Everything below is implemented and covered by tests. No

@@ -257,6 +257,27 @@ static void test_lru_cache() {
     auto b = tiny.acquire(0, 0, mk(0));
     CHECK(tiny.stats().bypasses == 1);
     CHECK(b.gate.data == mk(0).gate.data);
+
+    // Second-touch admission: first miss is served from host, second admits.
+    ExpertCache st(384 * 2, nullptr, Admission::SecondTouch, /*ghost_capacity=*/2);
+    auto s1 = st.acquire(0, 0, mk(0));
+    CHECK(s1.gate.data == mk(0).gate.data);  // host pointer: run on the CPU
+    CHECK(st.resident() == 0 && st.stats().deferred == 1 && st.stats().bytes_uploaded == 0);
+    auto s2 = st.acquire(0, 0, mk(0));
+    CHECK(s2.gate.data != mk(0).gate.data);  // admitted into the arena
+    CHECK(std::memcmp(s2.gate.data, mk(0).gate.data, 128) == 0);
+    CHECK(st.resident() == 1 && st.stats().bytes_uploaded == 384);
+    st.acquire(0, 0, mk(0));
+    CHECK(st.stats().hits == 1 && st.stats().misses == 2);
+    // One-off experts never displace the resident one ...
+    for (int e = 1; e <= 6; ++e) st.acquire(1, e, mk(e % 8));
+    CHECK(st.contains(0, 0) && st.resident() == 1 && st.stats().evictions == 0);
+    // ... and the bounded ghost list forgets old first touches (capacity 2).
+    CHECK(st.ghost_size() == 2);
+    st.acquire(1, 1, mk(1));  // key (1,1) was pushed out of the ghost list -> deferred again
+    CHECK(!st.contains(1, 1));
+    st.acquire(1, 6, mk(6));  // (1,6) is still remembered -> admitted
+    CHECK(st.contains(1, 6));
 }
 
 static void test_synthetic_model(const fs::path& dir) {
@@ -283,6 +304,19 @@ static void test_synthetic_model(const fs::path& dir) {
         CHECK(e.routing_trace()[0].size() == 2 * 2);  // 2 MoE layers x top-2
         for (auto& tok : e.routing_trace())
             for (int ex : tok) CHECK(ex >= 0 && ex < 8);
+
+        // Admission policy only changes *where* an expert runs, never the result.
+        for (Admission adm : {Admission::Always, Admission::SecondTouch}) {
+            EngineOptions cached = exact;
+            cached.expert_cache_bytes = 1 << 16;
+            cached.cache_admission = adm;
+            Engine ec(f, cached);
+            auto lc = ec.prefill({5, 9, 2, 7});
+            float worst = 0.0f;
+            for (size_t i = 0; i < lc.size(); ++i) worst = std::max(worst, std::fabs(lc[i] - logits[i]));
+            CHECK(worst == 0.0f);
+            if (adm == Admission::SecondTouch) CHECK(ec.expert_cache()->stats().deferred > 0);
+        }
 
         const auto plan = plan_residency(f, 1 << 20, 0, 0);
         CHECK(plan.n_routed_experts == 16);

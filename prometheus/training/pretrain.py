@@ -119,6 +119,7 @@ class PretrainArgs:
     ep: int = 1
     device: str = "auto"
     dtype: str = "float32"  # float32 | bfloat16 (autocast, CUDA only)
+    loss_chunk_size: int = 0  # >0: fused chunked cross-entropy (never materialises full logits)
     quiet: bool = False
 
     def resolved_model_config(self) -> PrometheusConfig:
@@ -146,6 +147,7 @@ def apply_train_yaml(args: PretrainArgs, path: str) -> PretrainArgs:
     args.ckpt_every = int(run.get("ckpt_every", args.ckpt_every))
     args.out_dir = str(run.get("out_dir", args.out_dir))
     args.dtype = str(run.get("dtype", args.dtype))
+    args.loss_chunk_size = int(run.get("loss_chunk_size", args.loss_chunk_size))
     args.dp_shard = int(par.get("dp_shard", args.dp_shard))
     args.ep = int(par.get("ep", args.ep))
     args.activation_checkpointing = str(par.get("activation_checkpointing", args.activation_checkpointing))
@@ -345,7 +347,10 @@ def train(args: PretrainArgs) -> List[Dict[str, float]]:
                 model.set_requires_gradient_sync(micro == args.grad_accum_steps - 1)
             ctx = torch.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else contextlib.nullcontext()
             with ctx:
-                out = model(b["input_ids"], labels=b["labels"], attn_bias=b["attn_bias"])
+                out = model(
+                    b["input_ids"], labels=b["labels"], attn_bias=b["attn_bias"],
+                    loss_chunk_size=args.loss_chunk_size or None,
+                )
             (out.loss / args.grad_accum_steps).backward()
             loss_sum += float(out.loss.detach()) / args.grad_accum_steps
             tokens += int((b["labels"][:, 1:] != -100).sum())
@@ -385,7 +390,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--model-config", default=d.model_config, help="tiny | debug | path to model YAML")
     ap.add_argument("--train-config", default=None, help="training YAML (run/parallel/optimizer/moe)")
     for name in ("steps", "seq_len", "micro_batch_size", "grad_accum_steps", "warmup_steps", "ckpt_every",
-                 "log_every", "seed", "bias_update_interval", "dp_shard", "ep", "synthetic_docs"):
+                 "log_every", "seed", "bias_update_interval", "dp_shard", "ep", "synthetic_docs",
+                 "loss_chunk_size"):
         ap.add_argument("--" + name.replace("_", "-"), type=int, default=None)
     for name in ("adamw_lr", "muon_lr", "grad_clip", "weight_decay", "min_lr_ratio"):
         ap.add_argument("--" + name.replace("_", "-"), type=float, default=None)
