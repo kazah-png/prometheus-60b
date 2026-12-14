@@ -1,4 +1,4 @@
-# Informe de ingeniería: PROMETHEUS-60B v0.1.0 → v0.2.0
+# Informe de ingeniería: PROMETHEUS-60B v0.1.0 → v0.3.0
 
 Fecha: 2026-12-11. Máquina de desarrollo: Windows 11, Intel i5-12400F (6C/12T,
 AVX2/FMA/F16C, sin AVX-512), 32 GB de RAM, NVIDIA RTX 4060 de 8 GB (sm_89,
@@ -210,3 +210,75 @@ desarrollo.
 - C++: 206 comprobaciones, 0 fallos (antes 187).
 - Python: suite completa en verde, con 4 tests nuevos de entropía cruzada por
   bloques y el caso multiproceso 2×2 ejecutándola.
+
+## 9. Actualización v0.3.0 (2026-12-14): paralelismo de contexto
+
+Se completa el segundo punto del roadmap. Hasta ahora, con 32k tokens las
+activaciones exigían 111 GiB por GPU incluso con 64 GPUs. El paralelismo de
+contexto (CP) reparte cada secuencia entre `cp` ranks.
+
+**Diseño** (`prometheus/training/context_parallel.py`). Es el CP por
+all-gather descrito en *The Llama 3 Herd of Models*, no ring attention:
+
+- La secuencia se corta en `2·cp` trozos y el rank `c` se queda con los trozos
+  `c` y `2cp−1−c`. Con máscara causal, cada rank hace exactamente el mismo
+  trabajo de atención (test `cp_causal_work`). Un reparto contiguo daría al
+  último rank unas `2cp−1` veces el trabajo del primero.
+- Cada capa calcula Q/K/V solo para sus tokens, aplica RoPE con las
+  posiciones *globales* y hace all-gather de K y V en el grupo `cp`. El
+  backward es un all-reduce del gradiente reunido, del que cada rank se queda
+  con su trozo.
+- Las claves llegan en orden rank-major, no en orden de secuencia. Como la
+  atención es invariante a permutar las claves junto con la máscara, basta
+  con construir la máscara de documentos `[B, 1, T/cp, T]` a partir de las
+  posiciones globales.
+- Los objetivos se desplazan antes de repartir (`labels_shifted=True`).
+  `cp_scaled_loss` escala la pérdida de cada rank para que la media de FSDP
+  sobre el mundo coincida con el gradiente sin repartir. Un rank sin
+  objetivos válidos aporta 0, no NaN.
+- `parallelize_model` construye la malla `[dp_shard, cp, ep]`, con los
+  expertos repartidos por FSDP sobre `dp_shard·cp`. El bucle acepta `--cp`.
+
+**Verificación** (medida; gloo en CPU, modelo tiny, filas empaquetadas con
+varios documentos y relleno):
+
+| malla dp × cp × ep | pérdida | gradientes (máx. rel.) | parámetros tras un paso |
+|---|---:|---:|---:|
+| 1 × 2 × 1 | 4,8e-7 | 9,8e-7 | 4,1e-5 |
+| 2 × 2 × 1 | 9,5e-7 | 6,3e-7 | 4,8e-6 |
+| 1 × 2 × 2 | 9,5e-7 | 5,8e-7 | 6,9e-6 |
+| 1 × 4 × 1 | 4,8e-7 | 6,5e-7 | 3,6e-5 |
+
+- El bucle de entrenamiento con `cp = 2` reproduce la pérdida por paso del
+  proceso único hasta el quinto decimal.
+- Con `cp 2 × ep 2` y checkpointing selectivo (la recomputación repite el
+  all-gather de K/V y el all-to-all de tokens), todos los ranks coinciden y la
+  pérdida baja de 6,25 a 3,70 en 12 pasos.
+- Python: 205 tests pasan (antes 187), 18 de ellos nuevos de CP.
+
+**Dimensionado del 60B** (derivado de `estimate_rank_memory`, GiB por GPU):
+
+| contexto | malla dp × cp × ep | total |
+|---|---|---:|
+| 32k | 8 × 1 × 8 (64 GPUs) | 111,3 |
+| 32k | 2 × 4 × 8 (64 GPUs) | 45,3 |
+| 262k | 1 × 16 × 8 (128 GPUs) | 106,0 |
+| 262k | 1 × 32 × 8 (256 GPUs) | 79,3 |
+
+- La etapa de 32k cabe en 64 × 80 GB con `cp = 4`.
+- A 262k aparece el límite propio de este diseño: cada capa guarda el K/V
+  reunido de toda la secuencia para el backward, 48 GiB por GPU, y esa
+  cantidad no baja al subir `cp`. Para 262k hará falta recomputar ese K/V en
+  el backward o usar ring attention. Queda como siguiente punto del roadmap.
+
+**Otros cambios**:
+
+- La atención con máscara aditiva explícita pasa por
+  `scaled_dot_product_attention` (kernels eficientes en GPU) en lugar del
+  camino eager en fp32. La suite completa sigue en verde.
+- Las figuras son deterministas (`svg.hashsalt` fijo), de modo que regenerarlas
+  sin cambios en los datos no produce diffs.
+- Hay una figura nueva, `context_parallel_memory`, en el README.
+- Limitación reconocida: la máscara de documentos es un tensor denso fp32
+  (1 GiB por fila a 32k con `cp = 4`). Las máscaras dentro del kernel
+  (FlexAttention) no están implementadas.

@@ -11,8 +11,9 @@ that every decision can be unit-tested on a single CPU process:
   ``sum(dispatch) == tokens * top_k``,
 * ``apply_fsdp2`` calls ``torch.distributed.fsdp.fully_shard`` (FSDP2) per
   decoder block when a process group exists, and is a no-op otherwise,
-* ``parallelize_model`` executes FSDP2 x expert parallelism on a real process
-  group (verified against a single-process reference with 2-4 gloo ranks),
+* ``parallelize_model`` executes FSDP2 x context parallelism x expert
+  parallelism on a real process group (verified against a single-process
+  reference with 2-4 gloo ranks),
 * ``estimate_rank_memory`` derives per-rank weight/gradient/optimizer/
   activation bytes for exactly that layout, so the sizing guide is
   quantitative (derived, not measured on a cluster).
@@ -46,6 +47,7 @@ class ParallelConfig:
     dp_shard: int = 8
     ep: int = 8
     tp: int = 1
+    cp: int = 1  # context parallelism: ranks sharing one sequence
     mesh_dims: Tuple[str, ...] = ("pp", "dp_shard", "ep")
     activation_checkpointing: str = "selective"  # "none" | "selective" | "full"
     checkpoint_layers: Tuple[int, ...] = (0, 12, 24, 36, 47)
@@ -58,7 +60,7 @@ class ParallelConfig:
 
     @property
     def world_size(self) -> int:
-        return self.pp * self.dp_shard * self.ep * self.tp
+        return self.pp * self.dp_shard * self.cp * self.ep * self.tp
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "ParallelConfig":
@@ -73,6 +75,7 @@ class ParallelConfig:
             dp_shard=int(par.get("dp_shard", 1)),
             ep=int(par.get("ep", 1)),
             tp=int(par.get("tp", 1)),
+            cp=int(par.get("cp", 1)),
             mesh_dims=tuple(par.get("mesh_dims", ["pp", "dp_shard", "ep"])),
             activation_checkpointing=str(par.get("activation_checkpointing", "selective")),
             checkpoint_layers=tuple(par.get("checkpoint_layers", ())),
@@ -99,7 +102,11 @@ class ParallelPlan:
             self.errors.append(
                 f"num_routed_experts={self.model.num_routed_experts} is not divisible by ep={self.config.ep}"
             )
-        if set(self.config.mesh_dims) - {"pp", "dp_shard", "ep", "tp"}:
+        if self.config.cp < 1:
+            self.errors.append(f"cp={self.config.cp} must be >= 1")
+        elif self.config.cp > 1 and self.config.seq_len % (2 * self.config.cp):
+            self.errors.append(f"seq_len={self.config.seq_len} is not divisible by 2*cp={2 * self.config.cp}")
+        if set(self.config.mesh_dims) - {"pp", "dp_shard", "cp", "ep", "tp"}:
             self.errors.append(f"unknown mesh dims {self.config.mesh_dims}")
         if len(set(self.config.mesh_dims)) != len(self.config.mesh_dims):
             self.errors.append("duplicate mesh dims")
@@ -128,12 +135,13 @@ class ParallelPlan:
     def shard_parameters(self, total_params: int) -> int:
         """Resident (sharded) parameters per rank in the ``parallelize_model`` layout.
 
-        Experts are split over ``ep`` and FSDP-sharded over ``dp_shard``; every
-        other parameter is FSDP-sharded over all ``dp_shard * ep`` ranks; each
-        pipeline stage holds ``1/pp`` of the layers.  Both paths therefore
-        divide by the full world size.
+        Experts are split over ``ep`` and FSDP-sharded over ``dp_shard * cp``;
+        every other parameter is FSDP-sharded over all ``dp_shard * cp * ep``
+        ranks; each pipeline stage holds ``1/pp`` of the layers.  Both paths
+        therefore divide by the full world size.
         """
-        return int(total_params / (self.config.pp * self.config.dp_shard * self.config.ep))
+        c = self.config
+        return int(total_params / (c.pp * c.dp_shard * c.cp * c.ep))
 
     def checkpoint_layers(self) -> List[int]:
         mode = self.config.activation_checkpointing
@@ -147,7 +155,8 @@ class ParallelPlan:
     def summary(self) -> str:
         lines = [
             f"world_size={self.config.world_size} mesh={self.config.mesh_dims}",
-            f"  pp={self.config.pp} dp_shard={self.config.dp_shard} ep={self.config.ep} tp={self.config.tp}",
+            f"  pp={self.config.pp} dp_shard={self.config.dp_shard} cp={self.config.cp} "
+            f"ep={self.config.ep} tp={self.config.tp}",
             f"  experts/rank={self.model.num_routed_experts // self.config.ep}",
             f"  checkpointed layers={self.checkpoint_layers()}",
             f"  valid={self.valid}" + ("" if self.valid else f" errors={self.errors}"),
@@ -224,7 +233,19 @@ class ParallelState:
     ep_rank: int = 0
     ep_size: int = 1
     ep_group: object = None
+    cp_rank: int = 0
+    cp_size: int = 1
+    cp_group: object = None
     fsdp: bool = False
+
+    @property
+    def data_rank(self) -> int:
+        """Index of this rank's data stream; the ``cp`` ranks of a group share it."""
+        return self.dp_rank * self.ep_size + self.ep_rank
+
+    @property
+    def data_world(self) -> int:
+        return self.dp_size * self.ep_size
 
     @property
     def is_main(self) -> bool:
@@ -237,14 +258,19 @@ def parallelize_model(
     device_type: Optional[str] = None,
     param_dtype: Optional[torch.dtype] = None,
 ) -> ParallelState:
-    """FSDP2 x expert parallelism on a ``[dp_shard, ep]`` mesh (torchtitan layout).
+    """FSDP2 x context x expert parallelism on a ``[dp_shard, cp, ep]`` mesh.
 
     * ``ep > 1``: rank ``(d, e)`` keeps experts ``[e*E/ep, (e+1)*E/ep)`` and every
       ``MoEBlock`` dispatches tokens with an all-to-all over the ``ep`` group.
-    * Routed experts are FSDP2-sharded over the ``dp_shard`` sub-mesh (ranks
-      that own the same expert slice); every other parameter (attention,
-      router, shared experts, embeddings, head) is FSDP2-sharded over the whole
-      world, since every rank consumes distinct data.
+    * ``cp > 1``: the ``cp`` ranks of a ``(dp, ep)`` cell hold slices of the
+      same sequences (see :mod:`prometheus.training.context_parallel`); every
+      attention layer all-gathers K/V over the ``cp`` group.
+    * Routed experts are FSDP2-sharded over the ``dp_shard * cp`` sub-mesh
+      (ranks that own the same expert slice); every other parameter
+      (attention, router, shared experts, embeddings, head) is FSDP2-sharded
+      over the whole world.  Each rank's loss is scaled so that FSDP's mean
+      over the world equals the unsharded gradient
+      (:func:`~prometheus.training.context_parallel.cp_scaled_loss`).
     * Expert gradients arrive summed over the ``ep`` peers that routed tokens
       to them; :func:`scale_expert_gradients` divides by ``ep`` so the update
       equals the single-process gradient of the global mean loss.
@@ -263,17 +289,29 @@ def parallelize_model(
     cfg = plan.config
     world = torch.distributed.get_world_size()
     if cfg.pp != 1 or cfg.tp != 1:
-        raise NotImplementedError("the training loop executes dp_shard x ep only; set pp=1 and tp=1")
-    if cfg.dp_shard * cfg.ep != world:
-        raise ValueError(f"dp_shard*ep = {cfg.dp_shard * cfg.ep} but WORLD_SIZE = {world}")
+        raise NotImplementedError("the training loop executes dp_shard x cp x ep only; set pp=1 and tp=1")
+    if cfg.dp_shard * cfg.cp * cfg.ep != world:
+        raise ValueError(f"dp_shard*cp*ep = {cfg.dp_shard * cfg.cp * cfg.ep} but WORLD_SIZE = {world}")
     plan.require_valid()
     device_type = device_type or ("cuda" if torch.cuda.is_available() else "cpu")
-    mesh = init_device_mesh(device_type, (cfg.dp_shard, cfg.ep), mesh_dim_names=("dp_shard", "ep"))
+    # Rank = (d * cp + c) * ep + e in both meshes: the 3-D mesh provides the
+    # dp / cp groups, the 2-D one the ep group and the expert FSDP sub-mesh
+    # (all ranks holding the same expert slice).
+    mesh3 = init_device_mesh(
+        device_type, (cfg.dp_shard, cfg.cp, cfg.ep), mesh_dim_names=("dp_shard", "cp", "ep")
+    )
+    mesh = init_device_mesh(device_type, (cfg.dp_shard * cfg.cp, cfg.ep), mesh_dim_names=("dp_cp", "ep"))
     world_mesh = init_device_mesh(device_type, (world,), mesh_dim_names=("world",))
     ep_rank = mesh["ep"].get_local_rank()
-    dp_rank = mesh["dp_shard"].get_local_rank()
+    dp_rank = mesh3["dp_shard"].get_local_rank()
+    cp_rank = mesh3["cp"].get_local_rank()
     ep_group = None
+    cp_group = None
     decoder = model.model  # type: ignore[attr-defined]
+    if cfg.cp > 1:
+        cp_group = mesh3["cp"].get_group()
+        for layer in decoder.layers:
+            layer.self_attn.cp_group = cp_group
     if cfg.ep > 1:
         shard_experts_for_ep(model, plan, ep_rank)
         ep_group = mesh["ep"].get_group()
@@ -292,7 +330,7 @@ def parallelize_model(
     fully_shard(decoder.embed_tokens, mesh=world_mesh, **kw)
     for layer in decoder.layers:
         if cfg.ep > 1 and isinstance(layer.mlp, MoEBlock):
-            fully_shard(layer.mlp.experts, mesh=mesh["dp_shard"], **kw)
+            fully_shard(layer.mlp.experts, mesh=mesh["dp_cp"], **kw)
         fully_shard(layer, mesh=world_mesh, **kw)
     head_kw = kw
     if mp is not None:  # keep logits / cross-entropy in fp32
@@ -308,6 +346,9 @@ def parallelize_model(
         ep_rank=ep_rank,
         ep_size=cfg.ep,
         ep_group=ep_group,
+        cp_rank=cp_rank,
+        cp_size=cfg.cp,
+        cp_group=cp_group,
         fsdp=True,
     )
 
@@ -518,11 +559,12 @@ def estimate_rank_memory(
     master_bits: float = 32.0,
     rollout_kv: bool = False,
     loss_chunk_size: Optional[int] = None,
+    dense_mask: bool = False,
 ) -> Dict[str, float]:
     """Per-rank GiB for the layout ``parallelize_model`` actually builds.
 
     * ``weights``/``grads``: fp32 master parameters and fp32-reduced gradients,
-      sharded over the whole ``dp_shard * ep`` world (per pipeline stage).
+      sharded over the whole ``dp_shard * cp * ep`` world (per pipeline stage).
     * ``optimizer_muon``: one ``optimizer_bits`` momentum buffer per *matrix*
       parameter (attention, dense/shared/routed FFN); ``optimizer_adamw``: two
       buffers for embeddings, LM head, norms and router.
@@ -531,17 +573,26 @@ def estimate_rank_memory(
       (routed experts counted at 1/ep) or the separately wrapped embedding /
       LM head.
     * ``activations``: ~8 hidden-sized bf16 tensors per layer kept for
-      backward with selective checkpointing (an estimate, not a measurement).
+      backward with selective checkpointing (an estimate, not a measurement),
+      for the ``seq / cp`` tokens a rank holds.
+    * ``cp_kv``: with ``cp > 1`` every layer keeps the all-gathered bf16 K and
+      V of the *full* sequence for backward: ``L * batch * seq * kv_dim * 4`` B.
     * ``logits``: fp32 logits + their gradient, ``rows * vocab * 8`` B, where
-      rows = ``batch * seq``, or ``loss_chunk_size`` with the fused chunked
-      cross-entropy of ``LMHead``.
+      rows = ``batch * seq / cp``, or ``loss_chunk_size`` with the fused
+      chunked cross-entropy of ``LMHead``.
+    * ``attn_mask``: only with ``dense_mask=True``: the fp32 additive mask
+      ``[batch, 1, seq/cp, seq]`` the reference loop materialises for packed
+      rows.  It is excluded by default because a production run at long
+      context would build document masks inside the attention kernel
+      (FlexAttention block masks), which this repository does not implement.
     * ``kv_cache``: only with ``rollout_kv=True`` (generation during RLVR).
     """
     seq_len = seq_len or plan.config.seq_len
     b = cfg.parameter_breakdown()
     total = cfg.total_parameters()
-    pp, dp, ep = plan.config.pp, plan.config.dp_shard, plan.config.ep
-    world = pp * dp * ep
+    pp, dp, ep, cp = plan.config.pp, plan.config.dp_shard, plan.config.ep, plan.config.cp
+    world = pp * dp * cp * ep
+    local_seq = seq_len / cp
     matrix = b["attention_total"] + b["dense_mlp_total"] + b["routed_experts_total"] + b["shared_experts_total"]
     vector_like = total - matrix
 
@@ -558,9 +609,13 @@ def estimate_rank_memory(
     largest_unit = max(moe_layer, dense_layer, b["embedding"], b["lm_head"])
     unsharded_peak = 2 * largest_unit * weight_bits / 8 / GIB
 
-    act_bytes = (n_layers / pp) * batch * seq_len * cfg.hidden_size * 2 * 8 / GIB
-    rows = batch * seq_len if not loss_chunk_size else min(batch * seq_len, loss_chunk_size)
+    act_bytes = (n_layers / pp) * batch * local_seq * cfg.hidden_size * 2 * 8 / GIB
+    kv_dim = cfg.num_key_value_heads * cfg.head_dim
+    cp_kv = (n_layers / pp) * batch * seq_len * kv_dim * 2 * 2 / GIB if cp > 1 else 0.0
+    local_rows = batch * local_seq
+    rows = local_rows if not loss_chunk_size else min(local_rows, loss_chunk_size)
     logits = rows * cfg.vocab_size * 4 * 2 / GIB
+    mask = batch * local_seq * seq_len * 4 / GIB if dense_mask else 0.0
     kv = cfg.kv_cache_bytes(batch, seq_len, kv_bits=kv_bits) / GIB if rollout_kv else 0.0
     parts = {
         "weights_gib": weights,
@@ -569,7 +624,9 @@ def estimate_rank_memory(
         "optimizer_adamw_gib": adamw_state,
         "unsharded_peak_gib": unsharded_peak,
         "activations_gib": act_bytes,
+        "cp_kv_gib": cp_kv,
         "logits_gib": logits,
+        "attn_mask_gib": mask,
         "kv_cache_gib": kv,
     }
     parts["total_gib"] = sum(parts.values())

@@ -166,6 +166,7 @@ def _setup(theme: str):
     t = THEMES[theme]
     plt.rcParams.update({
         "svg.fonttype": "none",  # keep text as text
+        "svg.hashsalt": "prometheus-60b",  # deterministic clip-path ids: unchanged data -> unchanged SVG
         "font.family": "sans-serif",
         "font.sans-serif": ["Helvetica", "Arial", "DejaVu Sans"],
         "font.size": 10.5,
@@ -348,6 +349,51 @@ def fig_memory(theme: str) -> Path:
     return _save(fig, "memory_per_gpu", theme)
 
 
+def fig_context_parallel(theme: str) -> Path:
+    """Per-GPU memory at long context with and without context parallelism (derived)."""
+    from prometheus.model.config import PrometheusConfig
+    from prometheus.training.distributed import ParallelConfig, ParallelPlan, estimate_rank_memory
+
+    plt, t = _setup(theme)
+    cfg = PrometheusConfig.from_yaml(ROOT / "configs" / "prometheus_60b_a3_5b.yaml")
+    # (seq, dp, cp, ep)
+    layouts = [(32768, 8, 1, 8), (32768, 4, 2, 8), (32768, 2, 4, 8),
+               (262144, 1, 16, 8), (262144, 1, 32, 8)]
+    parts = [("state", "weights + grads + optimizer"), ("activations_gib", "activations (seq / cp)"),
+             ("cp_kv_gib", "all-gathered K/V (full seq)"), ("other", "all-gather peak + logits")]
+    rows = []
+    for seq, dp, cp, ep in layouts:
+        m = estimate_rank_memory(cfg, ParallelPlan(ParallelConfig(pp=1, dp_shard=dp, cp=cp, ep=ep, seq_len=seq), cfg),
+                                 loss_chunk_size=2048)
+        m["state"] = m["weights_gib"] + m["grads_gib"] + m["optimizer_muon_gib"] + m["optimizer_adamw_gib"]
+        m["other"] = m["unsharded_peak_gib"] + m["logits_gib"]
+        rows.append(m)
+    fig, ax = plt.subplots(figsize=(10.2, 3.9))
+    x = range(len(layouts))
+    bottom = [0.0] * len(layouts)
+    colors = [t["c"][0], t["c"][3], t["c"][1], t["c"][5]]
+    for i, (key, label) in enumerate(parts):
+        vals = [r[key] for r in rows]
+        ax.bar(x, vals, bottom=bottom, color=colors[i], width=0.62, label=label, edgecolor="none")
+        bottom = [b_ + v for b_, v in zip(bottom, vals)]
+    for xi, total in zip(x, bottom):
+        ax.text(xi, total + 2, f"{total:.0f} GiB", ha="center", fontsize=9.5, fontweight="bold")
+    ax.axhline(80, color=t["line80"], lw=1.6, ls="--")
+    ax.text(2.45, 82, "80 GB H100", color=t["line80"], fontsize=9, ha="right", va="bottom")
+    ax.axvline(2.5, color=t["muted"], lw=1.0, ls=":")
+    ax.set_xticks(list(x), [f"{'32k' if s == 32768 else '262k'} · {dp * cp * ep} GPUs\ndp {dp} × cp {cp} × ep {ep}"
+                            for s, dp, cp, ep in layouts], fontsize=8.6)
+    ax.grid(axis="x", visible=False)
+    ax.set_ylabel("GiB per GPU")
+    ax.set_title("Context parallelism: 60B memory per GPU at long context (derived)", loc="left")
+    handles, labels = ax.get_legend_handles_labels()
+    ax.legend(handles[::-1], labels[::-1], fontsize=8.6, loc="upper left", bbox_to_anchor=(1.01, 1.0))
+    ax.set_ylim(0, max(bottom) * 1.15)
+    _footer(fig, t, "Derived from estimate_rank_memory (micro-batch 1, selective checkpointing, chunked CE 2,048). "
+                    "At 262k the gathered K/V does not shrink with cp.")
+    return _save(fig, "context_parallel_memory", theme)
+
+
 def fig_bandwidth(theme: str, rt: Dict[str, object]) -> Path:
     plt, t = _setup(theme)
     rows = [("CPU Q4_0 GEMV\n(AVX2, 12 threads)", rt["cpu_q4_0_gemv_gbps"], t["c"][5]),
@@ -413,7 +459,7 @@ def main(argv=None) -> int:
     written = []
     for theme in THEMES:
         written += [fig_parameters(theme), fig_training(theme, runs), fig_balance(theme, runs),
-                    fig_grpo(theme, runs), fig_memory(theme)]
+                    fig_grpo(theme, runs), fig_memory(theme), fig_context_parallel(theme)]
         if rt is not None and "gpu_q4_0_gemv_gbps" in rt:
             written += [fig_bandwidth(theme, rt), fig_cache(theme, rt)]
     for p in written:

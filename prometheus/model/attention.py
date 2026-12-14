@@ -192,8 +192,51 @@ def eager_attention(
     return torch.matmul(probs, v.float()).to(q.dtype)
 
 
+class _GatherSeq(torch.autograd.Function):
+    """Differentiable all-gather along the sequence axis (dim 2 of ``[B, H, T, D]``).
+
+    Backward: every rank's gathered output depends on every rank's shard, so the
+    gradient of shard ``r`` is the *sum* over ranks of the gathered gradient's
+    chunk ``r`` (all-reduce, then keep the own chunk).  Shards must be equal
+    length, which the load-balanced context-parallel split guarantees.
+    """
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, group) -> torch.Tensor:  # type: ignore[override]
+        import torch.distributed as dist
+
+        ctx.group = group
+        ctx.world = dist.get_world_size(group)
+        ctx.rank = dist.get_rank(group)
+        parts = [torch.empty_like(x) for _ in range(ctx.world)]
+        dist.all_gather(parts, x.contiguous(), group=group)
+        return torch.cat(parts, dim=2)
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):  # type: ignore[override]
+        import torch.distributed as dist
+
+        grad = grad.contiguous()
+        dist.all_reduce(grad, group=ctx.group)
+        return grad.chunk(ctx.world, dim=2)[ctx.rank].contiguous(), None
+
+
+def gather_sequence(x: torch.Tensor, group) -> torch.Tensor:
+    return _GatherSeq.apply(x, group)
+
+
 class GroupedQueryAttention(nn.Module):
-    """Causal GQA with QK-norm disabled (DeepSeek-style QK-norm is orthogonal)."""
+    """Causal GQA with QK-norm disabled (DeepSeek-style QK-norm is orthogonal).
+
+    Context parallelism (``cp_group`` set by
+    ``prometheus.training.distributed.parallelize_model``): each rank holds a
+    load-balanced slice of the sequence; after RoPE (applied with the slice's
+    *global* positions) K and V are all-gathered across the CP group, so every
+    local query attends over the full sequence.  This is the all-gather CP of
+    Llama 3: with GQA the gathered K/V are 1/4 of the hidden size each, and the
+    caller supplies the ``[B, 1, T_local, T]`` mask built from global positions
+    (``prometheus.training.context_parallel.cp_attention_bias``).
+    """
 
     def __init__(self, cfg: PrometheusConfig, layer_idx: int = 0) -> None:
         super().__init__()
@@ -210,6 +253,7 @@ class GroupedQueryAttention(nn.Module):
         self.v_proj = nn.Linear(cfg.hidden_size, cfg.num_key_value_heads * cfg.head_dim, bias=bias)
         self.o_proj = nn.Linear(cfg.num_attention_heads * cfg.head_dim, cfg.hidden_size, bias=bias)
         self.last_attn_weights: Optional[torch.Tensor] = None  # debugging only
+        self.cp_group = None  # context-parallel process group (training only)
 
     def forward(
         self,
@@ -237,6 +281,11 @@ class GroupedQueryAttention(nn.Module):
                 cache.lengths[self.layer_idx] if hasattr(cache, "lengths") else cache.seq_len
             )
             k, v = cache.append(self.layer_idx, k, v)
+        if self.cp_group is not None:
+            if cache is not None or attn_bias is None:
+                raise ValueError("context parallelism needs an explicit attn_bias and no KV cache")
+            k = gather_sequence(k, self.cp_group)
+            v = gather_sequence(v, self.cp_group)
         if self.num_groups > 1:
             k = k.repeat_interleave(self.num_groups, dim=1)
             v = v.repeat_interleave(self.num_groups, dim=1)
@@ -247,6 +296,11 @@ class GroupedQueryAttention(nn.Module):
             out = F.scaled_dot_product_attention(
                 q, k, v, is_causal=is_causal and past_len == 0, scale=self.scale
             )
+        elif use_sdpa and attn_bias is not None and attn_bias.dim() == 4 and attn_bias.shape[-1] == k.shape[-2]:
+            # Additive mask through SDPA (memory-efficient kernels on GPU) instead
+            # of materialising fp32 scores; rows are never fully masked (padding
+            # queries see themselves, see dataloader.block_diagonal_mask).
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias.to(q.dtype), scale=self.scale)
         else:
             bias = attn_bias
             if bias is not None and bias.dim() == 4 and bias.shape[-1] != k.shape[-2]:

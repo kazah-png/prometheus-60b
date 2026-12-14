@@ -6,7 +6,34 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [0.3.0] - 2026-12-14
+
 ### Added
+- **Context parallelism** (`cp`, `prometheus/training/context_parallel.py`).
+  One sequence is split over `cp` ranks with the all-gather design from
+  *The Llama 3 Herd of Models*:
+  - Load-balanced split: `2·cp` chunks, rank `c` keeps chunks `c` and
+    `2cp−1−c`, so every rank does exactly the same causal attention work.
+  - `GroupedQueryAttention` all-gathers K/V over the `cp` group after RoPE
+    with global positions. The backward is a differentiable all-reduce.
+  - Packed-document masks are built from global positions. Targets are
+    shifted before sharding (`labels_shifted=True` in the model).
+    `cp_scaled_loss` makes FSDP's world-mean gradient equal the unsharded one.
+  - `parallelize_model` runs a `[dp_shard, cp, ep]` mesh. Experts are
+    FSDP-sharded over `dp_shard·cp`. The loop takes `--cp` (or
+    `parallel.cp` in YAML).
+  - Verified with gloo on CPU against a single process for
+    dp × cp × ep ∈ {1×2×1, 2×2×1, 1×2×2, 1×4×1}: gradients equal to
+    ≤ 9.8e-7. The `cp = 2` loop reproduces the single-process losses, and
+    `cp 2 × ep 2` with selective recomputation trains with all ranks agreeing.
+- `estimate_rank_memory` models CP. Activations are divided by `cp`, plus the
+  gathered K/V term (`cp_kv_gib`), plus an optional dense-mask term
+  (`attn_mask_gib`). Derived results: the 32k stage fits on 64 × 80 GB with
+  `cp = 4` (45.3 GiB per GPU, 111.3 without CP). At 262k the gathered K/V
+  (48 GiB) does not shrink with `cp`, which is documented as the next limit.
+- A new chart, `context_parallel_memory`, light and dark.
 - **Visual tour in the README.** It shows a terminal card with real output
   from all three components, plus seven charts with light and dark variants
   that follow the GitHub theme through `<picture>`. The charts cover:
@@ -25,6 +52,16 @@ All notable changes to this project are documented here. The format follows
   SVG.
 - A `make figures` target, and a `figures` optional dependency (matplotlib).
   Tests and CI do not need it.
+
+### Changed
+- Attention with an explicit additive mask now goes through
+  `scaled_dot_product_attention` (memory-efficient kernels on GPU) instead of
+  the eager fp32 path.
+- Charts are deterministic: a fixed `svg.hashsalt` keeps unchanged data from
+  producing SVG diffs.
+- Checkpoints record `cp` in their layout when `cp > 1`. Older checkpoints
+  (`cp = 1`) still load.
+- The version is now 0.3.0 everywhere (Python, CMake, Cargo, CITATION).
 
 ## [0.2.0] - 2026-12-14
 

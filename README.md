@@ -19,7 +19,7 @@
 | layer | language | what it does |
 |---|---|---|
 | `prometheus/model` | PyTorch | the 60B sparse-MoE architecture (GQA, YaRN, aux-loss-free routing), with exact parameter accounting |
-| `prometheus/training` | PyTorch | FSDP2 × expert-parallel pre-training loop, Muon/AdamW, GRPO with verifiable rewards |
+| `prometheus/training` | PyTorch | FSDP2 × context-parallel × expert-parallel pre-training loop, Muon/AdamW, GRPO with verifiable rewards |
 | `prometheus/quantization` | Python | GGUF v3 writer/reader, Q8_0/Q4_0 codecs, AWQ calibration |
 | `runtime_cpp` | C++20 (+ NVRTC CUDA) | mmap GGUF runtime, SIMD kernels, quantized KV cache, VRAM expert LRU cache |
 | `agent_rust` | Rust | streaming tool-call parser, sandboxed tools, repository map, loop guard, verifiers |
@@ -110,19 +110,22 @@ flowchart LR
     B -. "token counts → EMA → b ← b − γ(E·load − 1)" .-> B
 ```
 
-### Training system (FSDP2 × expert parallelism)
+### Training system (FSDP2 × context parallelism × expert parallelism)
 
 ```text
-            mesh [dp_shard, ep]              e.g. 8 × 8 = 64 ranks
+         mesh [dp_shard, cp, ep]        e.g. 8 × 1 × 8 = 64 ranks at 8k,
+                                             2 × 4 × 8 = 64 ranks at 32k
  ┌──────────────────────────────────────────────────────────────────┐
- │ rank (d,e):  attention · router · shared · norms → FSDP2 / world │
- │              experts e·39 … e·39+38          → FSDP2 / dp_shard  │
- │              embed_tokens, lm_head           → own FSDP2 units   │
+ │ rank (d,c,e): attention · router · shared · norms → FSDP2 / world│
+ │               experts e·39 … e·39+38      → FSDP2 / dp_shard·cp  │
+ │               embed_tokens, lm_head       → own FSDP2 units      │
  │                                                                  │
- │  tokens ──all-to-all(ep)──▶ owner rank ──experts──▶ all-to-all ──┘
- │  grads: reduce-scatter (fp32) · experts ×1/ep · EP-aware clip   │
+ │  sequence: 2·cp chunks, rank c keeps chunks c and 2cp−1−c        │
+ │  attention: local Q · all-gather(cp) of K,V · document mask      │
+ │  tokens ──all-to-all(ep)──▶ owner rank ──experts──▶ all-to-all   │
+ │  grads: reduce-scatter (fp32) · experts ×1/ep · EP-aware clip    │
  │  Muon: full-matrix Newton–Schulz for 2-D shards, local for       │
- │        expert stacks · AdamW for embeddings/norms/router        │
+ │        expert stacks · AdamW for embeddings/norms/router         │
  └──────────────────────────────────────────────────────────────────┘
 ```
 
@@ -204,10 +207,29 @@ cross-entropy (`loss_chunk_size: 2048`). Figures are GiB per GPU.
 </picture>
 
 Without chunked cross-entropy, each row would need another 7 GiB of logits.
-Context extension to 32k+ still needs context parallelism, which is not
-implemented: activations alone reach 96 GiB per GPU. The development configurations train on a desktop CPU: tiny
-(0.82M) in seconds and debug (139.5M) at about 100–120 tokens/s (measured,
-i5-12400F).
+
+**Long context needs context parallelism (`cp`, implemented in v0.3.0).**
+At 32k tokens, activations alone reach 96 GiB per GPU without it. Splitting
+each sequence over `cp` ranks divides activations by `cp`. The cost is that
+every layer keeps the all-gathered K/V of the full sequence.
+
+| context | mesh dp × cp × ep | GiB / GPU (derived) | verdict |
+|---|---|---:|---|
+| 32k | 8 × 1 × 8 (64 GPUs) | 111.3 | does not fit |
+| 32k | 4 × 2 × 8 (64 GPUs) | 69.3 | fits |
+| 32k | 2 × 4 × 8 (64 GPUs) | 45.3 | fits |
+| 262k | 1 × 16 × 8 (128 GPUs) | 106.0 | does not fit: gathered K/V = 48 GiB |
+| 262k | 1 × 32 × 8 (256 GPUs) | 79.3 | at the limit, no headroom |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/figures/context_parallel_memory_dark.svg">
+  <img src="docs/assets/figures/context_parallel_memory_light.svg" alt="Derived per-GPU memory at 32k and 262k context for several context-parallel degrees against the 80 GB H100 limit">
+</picture>
+
+The 262k stage therefore also needs the gathered K/V to be recomputed or
+streamed (ring attention); see the roadmap. The development configurations
+train on a desktop CPU: tiny (0.82M) in seconds and debug (139.5M) at about
+100–120 tokens/s (measured, i5-12400F).
 
 ### 4.2 Local inference of the 60B model (derived)
 
@@ -286,6 +308,9 @@ python -m prometheus.training.pretrain --model-config configs/prometheus_debug_1
 # pre-training: FSDP2 x expert parallel (dp_shard * ep must equal the number of processes)
 torchrun --nproc-per-node 8 -m prometheus.training.pretrain --model-config configs/prometheus_debug_150m.yaml \
        --dp-shard 2 --ep 4 --dtype bfloat16 --activation-checkpointing selective --checkpoint-layers 2 6 10
+# + context parallelism (dp_shard * cp * ep processes; seq_len divisible by 2 * cp)
+torchrun --nproc-per-node 8 -m prometheus.training.pretrain --model-config configs/prometheus_debug_150m.yaml \
+       --dp-shard 1 --cp 4 --ep 2 --seq-len 4096 --loss-chunk-size 1024
 
 # export to GGUF and run the C++ runtime
 python scripts/export_gguf.py --preset debug --type q4_0 --out build/debug_q4_0.gguf
@@ -328,11 +353,11 @@ RTX 4060 8 GB, 32 GB RAM).
 | suite | result |
 |---|---|
 | `scripts/verify_60b_math.py` | PASS: 60,465,563,664 total / 3,510,061,072 active; three counts agree |
-| `pytest tests` (187 tests, including CUDA and multi-process) | 187 passed |
+| `pytest tests` (205 tests, including CUDA and multi-process) | 205 passed |
 | C++ unit tests (`prometheus-tests`) | 206 checks, 0 failures (GPU tests included) |
 | CTest | 3 / 3 |
 | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` | clean; 27 unit + 4 integration tests |
-| GitHub Actions (Ubuntu + Windows runners) | all green. `ci-cpp`: GCC, Clang and MSVC builds with CTest, plus an aarch64 (NEON) cross-compile. `ci-python`: 186 passed and 1 skipped (the CUDA test; runners have no GPU) on both OSes. `ci-rust`: fmt, clippy and 27 + 4 tests on both OSes |
+| GitHub Actions (Ubuntu + Windows runners) | all green. `ci-cpp`: GCC, Clang and MSVC builds with CTest, plus an aarch64 (NEON) cross-compile. `ci-python`: 204 passed and 1 skipped (the CUDA test; runners have no GPU) on both OSes. `ci-rust`: fmt, clippy and 27 + 4 tests on both OSes |
 
 Selected measurements. Each one is reproducible with the referenced test or
 command.
@@ -340,7 +365,9 @@ command.
 | what | result |
 |---|---|
 | FSDP2 × EP vs single process, 2–4 gloo ranks | gradients equal to ≤ 5.5e-7 (relative); parameters after one Muon+AdamW step equal to ≤ 4.8e-5 |
+| context parallelism vs single process (dp × cp × ep = 1×2×1, 2×2×1, 1×2×2, 1×4×1; packed rows with padding) | loss equal to ≤ 9.5e-7, gradients to ≤ 9.8e-7 (relative); post-step parameters to ≤ 4.1e-5 |
 | distributed loop (EP=2 / bf16 FSDP2 / 2×2 + selective checkpointing) | all ranks agree; loss 6.25 → 3.1–3.7 in 12 steps |
+| loop with cp = 2 vs single process | identical per-step loss to 5 decimals (6 steps); cp 2 × ep 2 with recomputation: 6.25 → 3.70 in 12 steps |
 | tiny model pre-training (60 steps, CPU) | loss 6.26 → 0.47 on a learnable synthetic corpus |
 | aux-loss-free balancing (tiny, 150 steps) | load deviation 0.112 (off) → 0.051 (γ = 1e-3) → 0.029 (γ = 1e-2), same final loss |
 | GRPO toy verifiable task | mean reward 0.03 → 0.99 in 40 steps |
@@ -383,8 +410,12 @@ Not done, and not claimed:
   throughput or memory measurements.
 - FSDP2/EP is verified on CPU (gloo, ≤ 4 processes). It has not been run with
   NCCL on GPUs or across nodes.
-- Pipeline/tensor/context parallelism are planned but not executed, so
-  long-context (32k+) training is not supported yet.
+- Pipeline and tensor parallelism are planned but not executed. Context
+  parallelism is executed and tested (v0.3.0). It uses the all-gather design,
+  so the gathered K/V (48 GiB per GPU at 262k) does not shrink with `cp`.
+- Packed-row document masks are materialised as dense `[T/cp, T]` tensors.
+  At long context a production run would build them inside the attention
+  kernel (FlexAttention block masks), and that is not implemented.
 - The Triton grouped-GEMM kernel has not been executed: there is no Triton
   wheel on the Windows dev host. Its PyTorch fallback is tested.
 - The C++ runtime runs attention and the shared experts on the CPU. The GPU
@@ -397,14 +428,17 @@ Next steps, in priority order:
 
 1. GPU-resident attention, shared experts and KV cache in the runtime
    (the planner already sizes them).
-2. Context parallelism for the 262k extension stage. Chunked cross-entropy is
-   already done (v0.2.0).
+2. For the 262k stage: recompute the gathered K/V in backward (or ring
+   attention) and kernel-side document masks.
 3. Optimizer-state CPU offload so a single 8-GPU node can fine-tune.
 4. NCCL validation on a multi-GPU node, recording measured tokens/s and memory
    alongside the derived estimates.
 
-Done in v0.2.0: second-touch admission for the expert cache (`--admit second`)
-and the fused chunked cross-entropy (`loss_chunk_size`).
+Done in v0.3.0: context parallelism (`cp`, load-balanced K/V all-gather),
+with gradients equal to the single-process ones and the 32k stage fitting in
+64 × 80 GB (derived). Done in v0.2.0: second-touch admission for the expert
+cache (`--admit second`) and the fused chunked cross-entropy
+(`loss_chunk_size`).
 
 ## 8. Documentation, citation and licence
 
@@ -415,7 +449,7 @@ and the fused chunked cross-entropy (`loss_chunk_size`).
 - [docs/RLVR_METHODOLOGY.md](docs/RLVR_METHODOLOGY.md): verifiers, GRPO
   objective, evidence.
 - [docs/INFORME_INGENIERIA.md](docs/INFORME_INGENIERIA.md): engineering
-  report for v0.1.0 (Spanish). It covers decisions, bugs found, measurements
+  report for v0.1.0 to v0.3.0 (Spanish). It covers decisions, bugs found, measurements
   and limitations.
 - [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md) ·
   [CITATION.cff](CITATION.cff)

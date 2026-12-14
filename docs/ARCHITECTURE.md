@@ -168,8 +168,9 @@ verifiers and the Rust stream parser build the opening reasoning tag from parts
 
 ### 6.1 Layout executed by `parallelize_model`
 
-The device mesh is `[dp_shard, ep]` (`WORLD_SIZE = dp_shard · ep`), using the
-torchtitan layout:
+The device mesh is `[dp_shard, cp, ep]` (`WORLD_SIZE = dp_shard · cp · ep`),
+using the torchtitan layout. With `cp = 1` it reduces to `[dp_shard, ep]`;
+context parallelism is described in §6.2.
 
 ```mermaid
 flowchart LR
@@ -222,7 +223,69 @@ Pipeline (`pp`) and tensor (`tp`) parallelism are validated by `ParallelPlan`
 but not executed by the loop. `parallelize_model` refuses `pp > 1` or `tp > 1`
 with an explicit error.
 
-### 6.2 Per-rank memory for the 60B model (derived, not measured)
+### 6.2 Context parallelism (`prometheus/training/context_parallel.py`)
+
+Context parallelism (CP) splits one sequence over `cp` ranks. The design is
+the all-gather CP described in *The Llama 3 Herd of Models* (§3.3), not ring
+attention.
+
+1. **Load-balanced split.** The sequence is cut into `2·cp` chunks and rank
+   `c` keeps chunks `c` and `2cp−1−c`. Under a causal mask, late chunks cost
+   more than early ones; pairing each chunk with its mirror gives every rank
+   exactly the same number of (query, key) pairs (`cp_causal_work`, tested).
+   A contiguous split would give the last rank about `2cp−1` times the work
+   of the first.
+2. **Attention.** Each rank computes Q, K and V for its own tokens and applies
+   RoPE with their *global* positions. `GroupedQueryAttention` then
+   all-gathers K and V over the `cp` group (`gather_sequence`). Its backward
+   is an all-reduce of the gathered gradient, keeping the rank's own chunk.
+   With 4:1 GQA, the gathered K and V are each a quarter of the hidden size.
+3. **Mask.** Keys arrive rank-major (rank 0's two chunks, then rank 1's, …),
+   not in sequence order. Softmax attention is invariant to permuting keys
+   together with the mask, so `cp_attention_bias` builds a `[B, 1, T/cp, T]`
+   mask from global positions and packed-document ids. It keeps keys that are
+   not in the future, in the same document and not padding; a padding query
+   sees itself. The test checks it equals the single-process
+   `block_diagonal_mask` with rows and columns permuted.
+4. **Targets and loss.** A rank's tokens are not contiguous, so targets are
+   shifted before sharding and the model is called with
+   `labels_shifted=True`. FSDP averages gradients over the world, so each
+   rank backpropagates `L_c = cp · CE_sum_c / N + z_c`, where `N` is the
+   target count all-reduced over the CP group (`cp_scaled_loss`). The mean of
+   `L_c` over the group is exactly the group's token-mean loss plus z-loss. A
+   rank whose slice has no valid target contributes 0, not NaN.
+5. **Mesh.** `parallelize_model` builds `[dp_shard, cp, ep]` for the dp and cp
+   groups and `[dp_shard·cp, ep]` for the ep group and the expert FSDP
+   sub-mesh. Both have the same row-major rank order. Data streams are
+   indexed by `(d, e)`; the `cp` ranks of a stream share its rows.
+
+**Verification** (`tests/test_context_parallel.py`, gloo on CPU, tiny MoE,
+packed rows with several documents and padded tails):
+
+| mesh dp × cp × ep | loss | grads (max rel.) | global norm (rel.) | params after step (max rel.) |
+|---|---:|---:|---:|---:|
+| 1 × 2 × 1 | 4.8e-7 | 9.8e-7 | 0 | 4.1e-5 |
+| 2 × 2 × 1 | 9.5e-7 | 6.3e-7 | 2.1e-7 | 4.8e-6 |
+| 1 × 2 × 2 | 9.5e-7 | 5.8e-7 | 2.1e-7 | 6.9e-6 |
+| 1 × 4 × 1 | 4.8e-7 | 6.5e-7 | 0 | 3.6e-5 |
+
+The training loop with `cp = 2` reproduces the single-process per-step loss
+to five decimals. With `cp 2 × ep 2` and selective checkpointing, where
+recomputation re-runs both the K/V all-gather and the token all-to-all, all
+ranks agree and the loss drops from 6.25 to 3.70 in 12 steps.
+
+Limits:
+
+- Every layer keeps the gathered K/V of the full sequence for backward:
+  `L · seq · kv_dim · 4` B, which is 48 GiB at 262k and does not shrink with
+  `cp`. The 262k stage needs that K/V to be recomputed in backward, or
+  streamed with ring attention. Neither is implemented.
+- The mask is a dense fp32 tensor (`[T/cp, T]` per row, 1 GiB at 32k with
+  `cp = 4`). Kernel-side document masks (FlexAttention) are not implemented.
+- A KV cache is incompatible with CP: CP is a training-time layout, and
+  generation runs unsharded.
+
+### 6.3 Per-rank memory for the 60B model (derived, not measured)
 
 These figures come from `estimate_rank_memory`, with seq 8,192, micro-batch 1,
 fp32 master weights, gradients and optimizer state, bf16 gathers, selective
@@ -242,9 +305,20 @@ Consequences:
 - One 8 × 80 GB node **cannot** fully pre-train the 60B model in this layout.
 - 16 × 80 GB fits with ~9 GiB of headroom; 32–64 GPUs leave ample room.
 - At 32k context the activation term alone grows to 96 GiB per rank (111 GiB
-  total at 64 ranks). Chunked cross-entropy already keeps logits at 2.3 GiB,
-  but the context-extension stage still needs context/sequence parallelism,
-  which is not implemented.
+  total at 64 ranks). Context parallelism (§6.2) divides activations by `cp`
+  and adds the gathered K/V:
+
+| context | ranks dp × cp × ep | state | activations | gathered K/V | gather peak + logits | **total** |
+|---|---|---:|---:|---:|---:|---:|
+| 32k | 64 = 8 × 1 × 8 | 10.6 | 96.0 | 0 | 4.6 | **111.3** |
+| 32k | 64 = 4 × 2 × 8 | 10.6 | 48.0 | 6.0 | 4.6 | **69.3** |
+| 32k | 64 = 2 × 4 × 8 | 10.6 | 24.0 | 6.0 | 4.6 | **45.3** |
+| 262k | 128 = 1 × 16 × 8 | 5.3 | 48.0 | 48.0 | 4.6 | **106.0** |
+| 262k | 256 = 1 × 32 × 8 | 2.7 | 24.0 | 48.0 | 4.6 | **79.3** |
+
+"State" is weights, gradients and Muon/AdamW buffers. The 32k stage fits at
+64 × 80 GB with `cp = 4`. At 262k the gathered K/V dominates and does not
+shrink with `cp`, so 256 GPUs end up at the 80 GB limit with no headroom.
 
 **Fused chunked cross-entropy.** `LMHead` computes the loss `loss_chunk_size`
 rows at a time and recomputes each chunk in backward, so the `[tokens, vocab]`
@@ -256,12 +330,13 @@ checkpointing (`tests/test_distributed_multiproc.py`).
   forward + backward on CPU): peak process commit went from 24.8 GB to
   17.5 GB with `loss_chunk_size=1024`, with the same loss to 1e-6.
 
-### 6.3 The loop (`prometheus/training/pretrain.py`)
+### 6.4 The loop (`prometheus/training/pretrain.py`)
 
 One optimizer step does the following:
 
-1. Draw `world × micro_batch × grad_accum` packed rows from a deterministic
-   permutation. Rank `r` takes a disjoint slice.
+1. Draw `dp_shard × ep × micro_batch × grad_accum` packed rows from a
+   deterministic permutation. Each data stream `(d, e)` takes a disjoint
+   slice; with `cp > 1` its `cp` ranks split every row (§6.2).
 2. Mask targets that fall on padding or cross a document boundary.
 3. Forward and backward, with FSDP2 gradient sync only on the last micro-step.
 4. Apply the 1/ep expert-gradient correction, then global-norm clipping.
@@ -291,6 +366,7 @@ Resuming from a checkpoint is bit-exact (`tests/test_pretrain.py`).
 | 60.47B total / 3.51B active | exact, three independent counts |
 | forward/backward/generation of the architecture | tested at debug (139.5M) and tiny (0.82M) scale |
 | FSDP2 × EP gradients equal single-process gradients | tested, 2–4 gloo processes, CPU |
+| context-parallel gradients equal single-process gradients | tested, 2–4 gloo processes, CPU, packed rows |
 | aux-loss-free balancing reduces load imbalance in training | measured on the tiny model |
 | GRPO improves a verifiable task | measured on a toy arithmetic task (see RLVR_METHODOLOGY.md) |
 | C++ runtime reproduces PyTorch logits | max \|Δ\| ≈ 1e-7 in exact mode |

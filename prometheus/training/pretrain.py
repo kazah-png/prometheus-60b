@@ -4,15 +4,18 @@ This module wires the pieces of :mod:`prometheus.training` into one runnable
 loop.  The same code path runs
 
 * single-process on a CPU or one GPU (the parallel plan collapses to 1x1), and
-* under ``torchrun`` with ``WORLD_SIZE = dp_shard * ep`` ranks, where
-  :func:`~prometheus.training.distributed.parallelize_model` applies FSDP2 and
-  expert parallelism (token all-to-all) on a ``[dp_shard, ep]`` mesh.
+* under ``torchrun`` with ``WORLD_SIZE = dp_shard * cp * ep`` ranks, where
+  :func:`~prometheus.training.distributed.parallelize_model` applies FSDP2,
+  context parallelism (K/V all-gather) and expert parallelism (token
+  all-to-all) on a ``[dp_shard, cp, ep]`` mesh.
 
 Per optimizer step it
 
-1. draws ``world * micro_batch * grad_accum`` packed rows from a deterministic
-   permutation (rank ``r`` takes a disjoint slice, so resuming at step ``s``
-   reproduces exactly the same data),
+1. draws ``dp_shard * ep * micro_batch * grad_accum`` packed rows from a
+   deterministic permutation (each data stream takes a disjoint slice, so
+   resuming at step ``s`` reproduces exactly the same data); with ``cp > 1``
+   the ``cp`` ranks of a stream split every row
+   (:mod:`prometheus.training.context_parallel`),
 2. masks cross-document / padding targets, runs forward + backward with
    optional bf16 autocast (CUDA only) and selective activation checkpointing,
 3. rescales expert-parallel gradients, clips the *global* gradient norm and
@@ -29,6 +32,9 @@ Example (CPU smoke run, a few minutes)::
 
     torchrun --nproc-per-node 4 -m prometheus.training.pretrain \
         --model-config tiny --dp-shard 2 --ep 2 --steps 20 --out-dir runs/ep
+
+    torchrun --nproc-per-node 2 -m prometheus.training.pretrain \
+        --model-config tiny --cp 2 --seq-len 256 --steps 20 --out-dir runs/cp
 """
 
 from __future__ import annotations
@@ -47,6 +53,7 @@ import torch
 
 from ..model.config import PrometheusConfig, RopeConfig, load_config
 from ..model.transformer import PrometheusForCausalLM
+from .context_parallel import cp_scaled_loss, shard_batch_for_cp
 from .dataloader import (
     PackedSequenceDataset,
     TokenizedCorpus,
@@ -117,6 +124,7 @@ class PretrainArgs:
     checkpoint_layers: List[int] = field(default_factory=list)
     dp_shard: int = 1
     ep: int = 1
+    cp: int = 1
     device: str = "auto"
     dtype: str = "float32"  # float32 | bfloat16 (autocast, CUDA only)
     loss_chunk_size: int = 0  # >0: fused chunked cross-entropy (never materialises full logits)
@@ -150,6 +158,7 @@ def apply_train_yaml(args: PretrainArgs, path: str) -> PretrainArgs:
     args.loss_chunk_size = int(run.get("loss_chunk_size", args.loss_chunk_size))
     args.dp_shard = int(par.get("dp_shard", args.dp_shard))
     args.ep = int(par.get("ep", args.ep))
+    args.cp = int(par.get("cp", args.cp))
     args.activation_checkpointing = str(par.get("activation_checkpointing", args.activation_checkpointing))
     args.checkpoint_layers = list(par.get("checkpoint_layers", args.checkpoint_layers))
     args.muon_lr = float(opt.get("muon", {}).get("lr", args.muon_lr))
@@ -189,7 +198,12 @@ class StepBatches:
         doc_ids = torch.stack([r["doc_ids"] for r in rows])
         labels = mask_cross_document_labels(torch.stack([r["labels"] for r in rows]), doc_ids)
         attn_bias = torch.cat([block_diagonal_mask(d, pad_id=-1) for d in doc_ids], dim=0)
-        return {"input_ids": input_ids, "labels": labels, "attn_bias": attn_bias}
+        return {"input_ids": input_ids, "labels": labels, "attn_bias": attn_bias, "doc_ids": doc_ids}
+
+    def cp_batch(self, step: int, micro: int, cp: int, cp_rank: int) -> Dict[str, torch.Tensor]:
+        """This CP rank's slice of ``batch(step, micro)`` (targets pre-shifted)."""
+        full = self.batch(step, micro)
+        return shard_batch_for_cp(full["input_ids"], full["labels"], full["doc_ids"], cp, cp_rank)
 
 
 def open_corpus(args: PretrainArgs, cfg: PrometheusConfig, rank: int) -> TokenizedCorpus:
@@ -220,13 +234,13 @@ def _ckpt_root(args: PretrainArgs) -> Path:
 def save_checkpoint(args: PretrainArgs, state: ParallelState, model, opt, step: int) -> Path:
     """Per-rank shard files (FSDP2 DTensor shards are saved as-is).
 
-    Resuming requires the same ``dp_shard x ep`` layout; a ``latest`` pointer is
-    written by rank 0 only after every rank has finished writing.
+    Resuming requires the same ``dp_shard x cp x ep`` layout; a ``latest``
+    pointer is written by rank 0 only after every rank has finished writing.
     """
     d = _ckpt_root(args) / f"step_{step:08d}"
     d.mkdir(parents=True, exist_ok=True)
     torch.save(
-        {"model": model.state_dict(), "optim": opt.state_dict(), "step": step, "layout": [state.dp_size, state.ep_size]},
+        {"model": model.state_dict(), "optim": opt.state_dict(), "step": step, "layout": _layout(state)},
         d / f"rank{state.rank:05d}.pt",
     )
     if is_distributed():
@@ -236,14 +250,19 @@ def save_checkpoint(args: PretrainArgs, state: ParallelState, model, opt, step: 
     return d
 
 
+def _layout(state: ParallelState) -> List[int]:
+    # cp = 1 keeps the two-element layout of checkpoints written before CP existed.
+    return [state.dp_size, state.ep_size] + ([state.cp_size] if state.cp_size > 1 else [])
+
+
 def load_checkpoint(args: PretrainArgs, state: ParallelState, model, opt) -> int:
     latest = _ckpt_root(args) / "latest"
     if not (args.resume and latest.exists()):
         return 0
     path = _ckpt_root(args) / latest.read_text(encoding="utf-8").strip() / f"rank{state.rank:05d}.pt"
     blob = torch.load(path, map_location="cpu", weights_only=False)
-    if list(blob["layout"]) != [state.dp_size, state.ep_size]:
-        raise ValueError(f"checkpoint layout {blob['layout']} != current [{state.dp_size}, {state.ep_size}]")
+    if list(blob["layout"]) != _layout(state):
+        raise ValueError(f"checkpoint layout {blob['layout']} != current {_layout(state)}")
     model.load_state_dict(blob["model"])
     opt.load_state_dict(blob["optim"])
     return int(blob["step"])
@@ -281,14 +300,15 @@ def train(args: PretrainArgs) -> List[Dict[str, float]]:
     """Run the loop; returns the per-step metric history (rank-averaged loss)."""
     rank, world = init_distributed_from_env()
     cfg = args.resolved_model_config()
-    if world == 1 and (args.dp_shard * args.ep) != 1:
+    if world == 1 and (args.dp_shard * args.cp * args.ep) != 1:
         # A cluster YAML (e.g. 8x8) run on one process: keep the policy, drop the mesh.
-        args.dp_shard, args.ep = 1, 1
+        args.dp_shard, args.cp, args.ep = 1, 1, 1
     par = ParallelConfig(
         pp=1,
         dp_shard=args.dp_shard,
         ep=args.ep,
         tp=1,
+        cp=args.cp,
         activation_checkpointing=args.activation_checkpointing,
         checkpoint_layers=tuple(args.checkpoint_layers),
         micro_batch_size=args.micro_batch_size,
@@ -322,7 +342,9 @@ def train(args: PretrainArgs) -> List[Dict[str, float]]:
 
     corpus = open_corpus(args, cfg, rank)
     ds = PackedSequenceDataset(corpus, args.seq_len, seed=args.seed)
-    batches = StepBatches(ds, rank, world, args.micro_batch_size, args.grad_accum_steps, args.seed)
+    batches = StepBatches(ds, state.data_rank, state.data_world, args.micro_batch_size, args.grad_accum_steps,
+                          args.seed)
+    cp = state.cp_size
     # Single-process CUDA runs use autocast; FSDP2 runs get bf16 compute from
     # the MixedPrecisionPolicy (fp32 master weights and reductions) instead.
     use_bf16 = args.dtype == "bfloat16" and device.type == "cuda" and not state.fsdp
@@ -332,7 +354,7 @@ def train(args: PretrainArgs) -> List[Dict[str, float]]:
     if state.is_main and not args.quiet:
         print(
             f"[pretrain] params={sum(p.numel() for p in model.parameters()):,} (local) world={world} "
-            f"dp_shard={state.dp_size} ep={state.ep_size} device={device} bf16={use_bf16} "
+            f"dp_shard={state.dp_size} cp={cp} ep={state.ep_size} device={device} bf16={use_bf16} "
             f"ckpt_layers={ckpt_layers} start_step={start} rows/step={batches.rows_per_step}"
         )
 
@@ -342,18 +364,35 @@ def train(args: PretrainArgs) -> List[Dict[str, float]]:
         opt.zero_grad(set_to_none=True)
         loss_sum, tokens = 0.0, 0
         for micro in range(args.grad_accum_steps):
-            b = {k: v.to(device) for k, v in batches.batch(step, micro).items()}
             if state.fsdp and hasattr(model, "set_requires_gradient_sync"):
                 model.set_requires_gradient_sync(micro == args.grad_accum_steps - 1)
             ctx = torch.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else contextlib.nullcontext()
-            with ctx:
-                out = model(
-                    b["input_ids"], labels=b["labels"], attn_bias=b["attn_bias"],
-                    loss_chunk_size=args.loss_chunk_size or None,
-                )
-            (out.loss / args.grad_accum_steps).backward()
-            loss_sum += float(out.loss.detach()) / args.grad_accum_steps
-            tokens += int((b["labels"][:, 1:] != -100).sum())
+            if cp > 1:
+                b = {k: v.to(device) for k, v in batches.cp_batch(step, micro, cp, state.cp_rank).items()}
+                n_local = (b["labels"] != -100).sum()
+                with ctx:
+                    # The chunked loss path divides by max(n_local, 1), so a
+                    # rank whose slice has no valid target contributes 0, not NaN.
+                    out = model(
+                        b["input_ids"], labels=b["labels"], position_ids=b["position_ids"],
+                        attn_bias=b["attn_bias"], labels_shifted=True,
+                        loss_chunk_size=args.loss_chunk_size or b["labels"].numel(),
+                    )
+                loss = cp_scaled_loss(out.loss, out.z_loss, n_local, cp, group=state.cp_group)
+                n_tok = int(n_local)
+            else:
+                b = {k: v.to(device) for k, v in batches.batch(step, micro).items()}
+                with ctx:
+                    out = model(
+                        b["input_ids"], labels=b["labels"], attn_bias=b["attn_bias"],
+                        loss_chunk_size=args.loss_chunk_size or None,
+                    )
+                loss = out.loss
+                n_tok = int((b["labels"][:, 1:] != -100).sum())
+            (loss / args.grad_accum_steps).backward()
+            # With cp > 1 the rank average of `loss` is the data-group mean loss.
+            loss_sum += float(loss.detach()) / args.grad_accum_steps
+            tokens += n_tok
         scale_expert_gradients(model, state)
         lr = opt.step()
         if args.bias_update_interval > 0 and (step + 1) % args.bias_update_interval == 0:
@@ -364,6 +403,8 @@ def train(args: PretrainArgs) -> List[Dict[str, float]]:
             "loss": _mean_over_ranks(loss_sum),
             "lr": lr,
             "grad_norm": opt.last_grad_norm,
+            # Approximate global rate: this rank's valid targets x world size
+            # (each CP rank holds 1/cp of a row's targets).
             "tokens_per_s": tokens * world / dt if dt > 0 else 0.0,
             "load_deviation": _load_deviation(model),
             "step_time_s": dt,
@@ -390,7 +431,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--model-config", default=d.model_config, help="tiny | debug | path to model YAML")
     ap.add_argument("--train-config", default=None, help="training YAML (run/parallel/optimizer/moe)")
     for name in ("steps", "seq_len", "micro_batch_size", "grad_accum_steps", "warmup_steps", "ckpt_every",
-                 "log_every", "seed", "bias_update_interval", "dp_shard", "ep", "synthetic_docs",
+                 "log_every", "seed", "bias_update_interval", "dp_shard", "ep", "cp", "synthetic_docs",
                  "loss_chunk_size"):
         ap.add_argument("--" + name.replace("_", "-"), type=int, default=None)
     for name in ("adamw_lr", "muon_lr", "grad_clip", "weight_decay", "min_lr_ratio"):

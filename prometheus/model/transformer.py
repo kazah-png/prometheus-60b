@@ -236,9 +236,14 @@ class PrometheusForCausalLM(nn.Module):
         output_hidden_states: bool = False,
         logits_to_keep: Optional[int] = None,
         loss_chunk_size: Optional[int] = None,
+        labels_shifted: bool = False,
     ) -> CausalLMOutput:
         """``loss_chunk_size`` (with ``labels``): fused chunked cross-entropy;
-        the returned ``logits`` is then ``None`` (they are never materialised)."""
+        the returned ``logits`` is then ``None`` (they are never materialised).
+
+        ``labels_shifted=True``: ``labels[:, t]`` is already the target of
+        position ``t`` (no internal shift).  Context parallelism needs this,
+        because a rank's tokens are not contiguous in the sequence."""
         hidden, aux, all_hidden = self.model(
             input_ids=input_ids,
             position_ids=position_ids,
@@ -249,7 +254,8 @@ class PrometheusForCausalLM(nn.Module):
         )
         z_loss = aux.get("z_loss")
         if labels is not None and loss_chunk_size and logits_to_keep is None:
-            loss = self.lm_head(hidden[:, :-1], labels=labels[:, 1:], chunk_size=loss_chunk_size)
+            h_in, y = (hidden, labels) if labels_shifted else (hidden[:, :-1], labels[:, 1:])
+            loss = self.lm_head(h_in, labels=y, chunk_size=loss_chunk_size)
             if z_loss is not None:
                 loss = loss + z_loss
             self.last_aux = {k: (v.detach() if torch.is_tensor(v) else v) for k, v in aux.items()}
@@ -263,8 +269,12 @@ class PrometheusForCausalLM(nn.Module):
         logits = self.lm_head(hidden_lm.float())
         loss = None
         if labels is not None:
-            shift_logits = logits[:, :-1] if logits_to_keep is None else logits
-            shift_labels = labels[:, 1:] if logits_to_keep is None else labels[:, -logits_to_keep:]
+            if labels_shifted:
+                shift_logits = logits
+                shift_labels = labels if logits_to_keep is None else labels[:, -logits_to_keep:]
+            else:
+                shift_logits = logits[:, :-1] if logits_to_keep is None else logits
+                shift_labels = labels[:, 1:] if logits_to_keep is None else labels[:, -logits_to_keep:]
             loss = F.cross_entropy(
                 shift_logits.reshape(-1, shift_logits.shape[-1]),
                 shift_labels.reshape(-1),
