@@ -1,0 +1,103 @@
+{
+  "collected": "2026-12-14T02:19:56+01:00",
+  "host": {
+    "platform": "Windows-10-10.0.26300-SP0",
+    "processor": "Intel64 Family 6 Model 151 Stepping 2, GenuineIntel",
+    "runtime_info": "prometheus-run (C++20)\ncpu: avx2=1 fma=1 f16c=1 avx512f=0 neon=0 compiled_avx2=1\nthreads: 12\ncuda: NVIDIA GeForce RTX 4060 (sm_89), 8188 MiB total, 7106 MiB free, kernels JIT-compiled via NVRTC"
+  },
+  "repeats": 5,
+  "commands": {
+    "cpu_q4_0_gemv_gbps": "prometheus-run bench-kernels --mb 256",
+    "gpu": "prometheus-run bench-cuda --mb 256"
+  },
+  "cpu_q4_0_gemv_gbps": {
+    "min": 12.15,
+    "median": 18.09,
+    "max": 21.2,
+    "runs": [
+      20.55,
+      12.15,
+      18.09,
+      17.58,
+      21.2
+    ]
+  },
+  "gpu_q4_0_gemv_gbps": {
+    "min": 208.69,
+    "median": 217.85,
+    "max": 232.16,
+    "runs": [
+      231.34,
+      208.69,
+      217.85,
+      232.16,
+      215.18
+    ]
+  },
+  "h2d_pinned_gbps": {
+    "min": 12.66,
+    "median": 12.73,
+    "max": 12.75,
+    "runs": [
+      12.75,
+      12.72,
+      12.73,
+      12.73,
+      12.66
+    ]
+  },
+  "h2d_pageable_gbps": {
+    "min": 6.48,
+    "median": 7.98,
+    "max": 9.91,
+    "runs": [
+      7.98,
+      8.17,
+      6.48,
+      9.91,
+      6.88
+    ]
+  },
+  "expert_cache": {
+    "8MiB/always": {
+      "budget_mib": 8,
+      "admit": "always",
+      "uploaded_mib": 400.1,
+      "evictions": 1653.0,
+      "deferred": 0.0,
+      "hit_rate": 0.341,
+      "tok_per_s": 113.45,
+      "command": "prometheus-run bench build/debug_q4_0.gguf --n 128 --cuda-experts --expert-cache-mb 8 --admit always"
+    },
+    "8MiB/second": {
+      "budget_mib": 8,
+      "admit": "second",
+      "uploaded_mib": 180.59,
+      "evictions": 728.0,
+      "deferred": 799.0,
+      "hit_rate": 0.391,
+      "tok_per_s": 61.0,
+      "command": "prometheus-run bench build/debug_q4_0.gguf --n 128 --cuda-experts --expert-cache-mb 8 --admit second"
+    },
+    "32MiB/always": {
+      "budget_mib": 32,
+      "admit": "always",
+      "uploaded_mib": 27.76,
+      "evictions": 0.0,
+      "deferred": 0.0,
+      "hit_rate": 0.954,
+      "tok_per_s": 49.05,
+      "command": "prometheus-run bench build/debug_q4_0.gguf --n 128 --cuda-experts --expert-cache-mb 32 --admit always"
+    },
+    "32MiB/second": {
+      "budget_mib": 32,
+      "admit": "second",
+      "uploaded_mib": 26.82,
+      "evictions": 0.0,
+      "deferred": 117.0,
+      "hit_rate": 0.91,
+      "tok_per_s": 62.01,
+      "command": "prometheus-run bench build/debug_q4_0.gguf --n 128 --cuda-experts --expert-cache-mb 32 --admit second"
+    }
+  }
+}

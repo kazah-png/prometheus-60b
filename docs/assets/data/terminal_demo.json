@@ -1,0 +1,35 @@
+{
+ "captured": "2026-12-14T02:26:39+01:00",
+ "blocks": [
+  {
+   "cmd": "python scripts/verify_60b_math.py",
+   "out": [
+    "total                 : 60,465,563,664  (60.466B)",
+    "active / token        : 3,510,061,072  (3.510B non-embedding)",
+    "active incl. lm_head  : 4,132,390,928  (4.132B)",
+    "PASS: all parameter counts agree; 60B/3.5B targets satisfied"
+   ]
+  },
+  {
+   "cmd": "prometheus-agent parse < episode.txt",
+   "out": [
+    "{\"type\":\"text\",\"text\":\"<|im_start|>assistant\\n\"}",
+    "{\"type\":\"think_start\"}",
+    "{\"type\":\"think\",\"text\":\"The test fails because add() subtracts.\"}",
+    "{\"type\":\"think_end\"}",
+    "{\"type\":\"text\",\"text\":\"I will fix it.\"}",
+    "{\"type\":\"tool_call\",\"call\":{\"name\":\"patch_file\",\"arguments\":{\"new\":\"a + b\",\"old\":\"a - b\",\"path\":\"src/lib.rs\"}}}",
+    "{\"type\":\"text\",\"text\":\"<|im_end|>\\n\"}"
+   ]
+  },
+  {
+   "cmd": "prometheus-run bench build/debug_q4_0.gguf --n 64 --cuda-experts --expert-cache-mb 8 --admit second",
+   "out": [
+    "64 decode steps in 414.13 ms -> 154.54 tok/s (measured, this host, this model file)",
+    "expert cache [cuda:NVIDIA GeForce RTX 4060]:",
+    "  hits=546 misses=734 evictions=309 bypass=0 deferred=392",
+    "  admit=second hit_rate=0.427 uploaded=81.16 MiB resident=33"
+   ]
+  }
+ ]
+}

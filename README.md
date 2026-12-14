@@ -32,10 +32,33 @@
 > Every number below is either *measured* (with host and command) or *derived*
 > (arithmetic on exact counts and measured bandwidths), and is labelled as such.
 
+## Visual tour
+
+<p align="center">
+  <img src="docs/assets/figures/terminal_demo.svg" alt="Real CLI output: exact 60B parameter check in Python, the Rust agent splitting a model turn into reasoning, text and a tool call, and the C++ runtime decoding with the VRAM expert cache" width="860">
+</p>
+
+The terminal above is real output from the three components, captured by
+`scripts/make_terminal_demo.py`. Every chart in this README is drawn by
+`scripts/make_figures.py` from runs and benchmarks in this repository; see
+[§6.1](#61-measured-results-in-charts) or run `make figures`.
+
+<table>
+  <tr>
+    <td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/figures/training_dark.svg"><img src="docs/assets/figures/training_light.svg" alt="Pre-training loss curves: single process and 2-4 process FSDP2 x EP runs" width="100%"></picture></td>
+    <td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/figures/expert_cache_dark.svg"><img src="docs/assets/figures/expert_cache_light.svg" alt="Expert cache: second-touch admission cuts PCIe uploads at 8 MiB" width="100%"></picture></td>
+  </tr>
+  <tr>
+    <td><b>Training actually learns:</b> tiny MoE, then FSDP2 × EP across 2–4 processes</td>
+    <td><b>Runtime expert cache:</b> second-touch admission cuts PCIe traffic by 55 %</td>
+  </tr>
+</table>
+
 ---
 
 ## Contents
 
+- [Visual tour](#visual-tour)
 1. [Architecture](#1-architecture)
 2. [Parameter breakdown](#2-parameter-breakdown)
 3. [Hybrid VRAM/RAM inference pipeline](#3-hybrid-vramram-inference-pipeline)
@@ -124,6 +147,11 @@ The active count is 4,132,390,928 if the LM head is included.
 
 Weight memory: fp32 225.3 GiB · bf16 112.6 GiB · Q8_0 59.8 GiB · Q4_0 31.7 GiB.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/figures/parameters_dark.svg">
+  <img src="docs/assets/figures/parameters_light.svg" alt="Total vs active parameters: routed experts are 93 % of the total but 21 % of the active compute">
+</picture>
+
 ## 3. Hybrid VRAM/RAM inference pipeline
 
 ```mermaid
@@ -170,9 +198,14 @@ cross-entropy (`loss_chunk_size: 2048`). Figures are GiB per GPU.
 | 32 × H100 80 GB | 4 × 8 | 49.9 | fits |
 | 64 × H100 80 GB (default `training_fsdp_ep.yaml`) | 8 × 8 | 39.3 | fits; 39 experts per EP rank |
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/figures/memory_per_gpu_dark.svg">
+  <img src="docs/assets/figures/memory_per_gpu_light.svg" alt="Derived per-GPU memory for 60B pre-training at 8, 16, 32 and 64 GPUs against the 80 GB H100 limit">
+</picture>
+
 Without chunked cross-entropy, each row would need another 7 GiB of logits.
 Context extension to 32k+ still needs context parallelism, which is not
-implemented: activations alone reach 96 GiB per GPU. The development configurations train on a laptop-class CPU: tiny
+implemented: activations alone reach 96 GiB per GPU. The development configurations train on a desktop CPU: tiny
 (0.82M) in seconds and debug (139.5M) at about 100–120 tokens/s (measured,
 i5-12400F).
 
@@ -312,12 +345,35 @@ command.
 | aux-loss-free balancing (tiny, 150 steps) | load deviation 0.112 (off) → 0.051 (γ = 1e-3) → 0.029 (γ = 1e-2), same final loss |
 | GRPO toy verifiable task | mean reward 0.03 → 0.99 in 40 steps |
 | C++ vs PyTorch logits, exact mode | max \|Δ\| ≈ 1e-7 (F32, Q8_0, Q4_0) |
-| GPU Q4_0 GEMV, RTX 4060 | 228–235 GB/s (first kernel version: 31.6 GB/s) |
-| CPU Q4_0 GEMV, i5-12400F | 22.6–23.4 GB/s |
+| GPU Q4_0 GEMV, RTX 4060 | 209–235 GB/s across sessions, ≈ 77–86 % of the 272 GB/s spec (first kernel version: 31.6 GB/s) |
+| CPU Q4_0 GEMV, i5-12400F | 12–23 GB/s depending on background load (best runs 22.6–23.4) |
 | debug model decode (139.5M, Q4_0, 128 steps) | CPU 113–209 tok/s (range spans background load); GPU experts with a 64 MiB LRU: 182–191 tok/s at a 95 % hit rate |
 | expert-cache admission, 8 MiB VRAM cache (debug model, 128 steps) | `--admit second` vs `always`: PCIe uploads 400.1 → 180.6 MiB, evictions 1,653 → 728, hit rate 34.1 % → 39.1 % (deterministic counters) |
 | fused chunked cross-entropy (debug model, 4 × 4,096 tokens, CPU) | peak memory 24.8 → 17.5 GB, same loss to 1e-6 |
 | agent episode | patches a failing crate, `cargo test` passes inside the sandbox, verifier reward 1.0 |
+
+### 6.1 Measured results in charts
+
+Regenerate with `make figures`. That runs `scripts/make_figures.py --collect`,
+which takes about 2 minutes on a 6-core CPU, and
+`scripts/collect_runtime_measurements.py`, which needs the built runtime and a
+GPU for the CUDA rows. Raw data lives in
+[`docs/assets/data/`](docs/assets/data).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/figures/router_balance_dark.svg">
+  <img src="docs/assets/figures/router_balance_light.svg" alt="Router load deviation over 150 steps for gamma 0, 1e-3 and 1e-2">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/figures/grpo_dark.svg">
+  <img src="docs/assets/figures/grpo_light.svg" alt="GRPO mean verifier reward rising from 0.03 to 0.99 in 40 steps">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/figures/runtime_bandwidth_dark.svg">
+  <img src="docs/assets/figures/runtime_bandwidth_light.svg" alt="Measured CPU and GPU Q4_0 GEMV bandwidth and host-to-device copy bandwidth">
+</picture>
 
 ## 7. Limitations and roadmap
 

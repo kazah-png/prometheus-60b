@@ -6,7 +6,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+- **Visual tour in the README.** It shows a terminal card with real output
+  from all three components, plus seven charts with light and dark variants
+  that follow the GitHub theme through `<picture>`. The charts cover:
+  - the parameter split (exact);
+  - per-GPU training memory (derived, labelled);
+  - pre-training loss curves (single process and FSDP2 × EP), router
+    balancing and the GRPO reward;
+  - runtime bandwidth (min/median/max over 5 runs) and expert-cache
+    admission. These two come from measurements.
+- `scripts/make_figures.py` re-runs the experiments with `--collect` and
+  redraws every chart from `docs/assets/data/*.json`.
+- `scripts/collect_runtime_measurements.py` runs the C++ benchmarks
+  repeatedly and stores min/median/max. Local paths are stripped from its
+  output.
+- `scripts/make_terminal_demo.py` captures real CLI output and renders it as
+  SVG.
+- A `make figures` target, and a `figures` optional dependency (matplotlib).
+  Tests and CI do not need it.
 
 ## [0.2.0] - 2026-12-14
 

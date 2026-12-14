@@ -9,6 +9,7 @@
 #   make export-gguf  export the debug model to build/debug_q4_0.gguf
 #   make bench        decode benchmark of the debug GGUF (numbers are host-specific)
 #   make pretrain-smoke  60-step CPU pre-training smoke run of the tiny MoE
+#   make figures      re-run experiments/benchmarks and redraw docs/assets/figures (needs matplotlib)
 #
 # Override tools on the command line, e.g. `make test PYTHON=python3.11`.
 
@@ -22,12 +23,12 @@ JOBS      ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 
 
 RUN_BIN := $(BUILD_DIR)/prometheus-run
 
-.PHONY: all verify test test-python build-cpp test-cpp test-rust export-gguf bench pretrain-smoke clean help
+.PHONY: all verify test test-python build-cpp test-cpp test-rust export-gguf bench pretrain-smoke figures clean help
 
 all: verify build-cpp test
 
 help:
-	@sed -n '2,13p' Makefile
+	@sed -n '2,14p' Makefile
 
 verify:
 	$(PYTHON) scripts/verify_60b_math.py
@@ -60,6 +61,12 @@ bench: build-cpp export-gguf
 pretrain-smoke:
 	$(PYTHON) -m prometheus.training.pretrain --model-config tiny --steps 60 --seq-len 128 \
 		--micro-batch-size 4 --out-dir runs/tiny --no-resume
+
+figures: build-cpp export-gguf
+	$(PYTHON) scripts/collect_runtime_measurements.py --repeats 5
+	$(PYTHON) scripts/make_figures.py --collect
+	cd agent_rust && $(CARGO) build --release
+	$(PYTHON) scripts/make_terminal_demo.py
 
 clean:
 	$(CMAKE) -E rm -rf $(BUILD_DIR) runs
