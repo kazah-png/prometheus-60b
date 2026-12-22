@@ -2,8 +2,10 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -280,6 +282,82 @@ static void test_lru_cache() {
     CHECK(st.contains(1, 6));
 }
 
+// A small header fixture independent of the model writer, with optional
+// padding and a caller-chosen data extent. No model or inference is needed.
+static void write_tensor_fixture(const fs::path& path, const std::vector<uint64_t>& dims,
+                                 GGMLType type, uint64_t offset, size_t payload,
+                                 uint32_t alignment = 32, bool pad_header = true) {
+    std::ofstream out(path, std::ios::binary);
+    auto put = [&](auto value) {
+        out.write(reinterpret_cast<const char*>(&value), sizeof(value));
+    };
+    auto str = [&](const std::string& value) {
+        put(static_cast<uint64_t>(value.size()));
+        out.write(value.data(), static_cast<std::streamsize>(value.size()));
+    };
+    out.write("GGUF", 4);
+    put(uint32_t{3});
+    put(uint64_t{1});
+    put(uint64_t{1});
+    str("general.alignment");
+    put(static_cast<uint32_t>(GGUFValueType::UINT32));
+    put(alignment);
+    str("example");
+    put(static_cast<uint32_t>(dims.size()));
+    for (auto dim : dims) put(dim); // ggml dimension order
+    put(static_cast<uint32_t>(type));
+    put(offset);
+    if (pad_header) {
+        const auto pos = static_cast<size_t>(out.tellp());
+        for (size_t i = 0; i < (alignment - pos % alignment) % alignment; ++i) out.put(0);
+    }
+    for (size_t i = 0; i < payload; ++i) out.put(0);
+    if (!out) throw std::runtime_error("cannot write tensor fixture");
+}
+
+static void test_gguf_tensor_extents(const fs::path& dir) {
+    const auto path = dir / "extent.gguf";
+    auto rejects = [&](const std::vector<uint64_t>& dims, GGMLType type,
+                       uint64_t offset, size_t payload, uint32_t alignment = 32,
+                       bool pad_header = true) {
+        write_tensor_fixture(path, dims, type, offset, payload, alignment, pad_header);
+        bool threw = false;
+        try {
+            GGUFFile f(path.string());
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw);
+    };
+    // A valid record ending exactly at EOF, after an aligned gap.
+    write_tensor_fixture(path, {4, 2}, GGMLType::F32, 32, 64);
+    {
+        GGUFFile f(path.string());
+        CHECK(f.tensor("example").shape == std::vector<int64_t>({2, 4}));
+        CHECK(f.tensor("example").nbytes == 32);
+        CHECK(f.data_offset() + 64 == f.file_size());
+    }
+    write_tensor_fixture(path, {32, 2}, GGMLType::Q4_0, 0, 36);
+    {
+        GGUFFile f(path.string());
+        CHECK(f.tensor("example").nbytes == 36);
+        CHECK(f.tensor("example").row_bytes() == 18);
+    }
+    rejects({4, 2}, GGMLType::F32, 32, 63); // one byte short
+    rejects({4}, GGMLType::F32, 1, 32); // misaligned
+    rejects({0}, GGMLType::F32, 0, 32);
+    rejects({16, 2}, GGMLType::Q4_0, 0, 32); // total fits one block, rows do not
+    rejects({4}, GGMLType::F32, 64, 32); // offset beyond end
+    rejects({4}, GGMLType::F32, 0, 0, 4096, false); // missing padding
+    // Dimensions and sizes must be representable before multiplying;
+    // a tiny file cannot claim an extent larger than its mapping.
+    const auto max = std::numeric_limits<uint64_t>::max();
+    rejects({max}, GGMLType::F32, 0, 32);
+    rejects({uint64_t{1} << 62, 4}, GGMLType::F32, 0, 32);
+    rejects({uint64_t{1} << 62}, GGMLType::F32, 0, 32);
+    rejects({4}, GGMLType::F32, max - 31, 32);
+}
+
 static void test_synthetic_model(const fs::path& dir) {
     for (GGMLType t : {GGMLType::F32, GGMLType::Q8_0, GGMLType::Q4_0}) {
         const std::string path = (dir / (std::string("synthetic_") + type_name(t) + ".gguf")).string();
@@ -390,6 +468,7 @@ int main() {
         {"rope", test_rope},
         {"kv_cache", test_kv_cache},
         {"lru_cache", test_lru_cache},
+        {"gguf_tensor_extents", [&] { test_gguf_tensor_extents(dir); }},
         {"synthetic_model", [&] { test_synthetic_model(dir); }},
         {"cuda", [&] { test_cuda(dir); }},
     };

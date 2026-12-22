@@ -6,7 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-Nothing yet.
+### Fixed
+- Validate GGUF tensor shapes, quantized row widths and full data extents
+  before exposing views into an mmap. Reject truncated padding, invalid
+  dimensions and out-of-range byte counts without relying on unchecked
+  size arithmetic. Regression tests use small, independently written headers
+  rather than trained models.
 
 ## [0.3.0] - 2026-12-14
 

@@ -41,6 +41,14 @@ flowchart LR
 | host | resident set + all routed experts | Pages are faulted in on first touch. The OS page cache decides what stays in RAM. |
 | VRAM | LRU cache of routed experts | `ExpertCache`. The key is `(layer, expert)`; misses upload gate/up/down and evict least-recently-used entries until the new expert fits. |
 
+The loader validates the complete tensor extent before constructing a view:
+dimensions must be positive with a representable element count, quantized
+rows must contain whole blocks, and the aligned data start, relative offset
+and payload must all fit in the mapped file. These checks cover malformed
+descriptors, not model authenticity. The C++ regression suite exercises
+small independent GGUF fixtures, including an exact end-of-file boundary
+and rejected truncated or inconsistent descriptors.
+
 ### What runs where today
 
 | computation | device |

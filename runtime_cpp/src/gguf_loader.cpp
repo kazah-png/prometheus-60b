@@ -2,6 +2,7 @@
 
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
@@ -158,7 +159,7 @@ public:
 
 private:
     void need(size_t n) const {
-        if (pos_ + n > size_) throw std::runtime_error("GGUF header truncated");
+        if (n > size_ - pos_) throw std::runtime_error("GGUF header truncated");
     }
     const uint8_t* base_;
     size_t size_;
@@ -213,7 +214,12 @@ GGUFFile::GGUFFile(const std::string& path) : file_(std::make_unique<MappedFile>
         const auto t = static_cast<GGUFValueType>(c.read<uint32_t>());
         metadata_[key] = read_value(c, t);
     }
-    if (has("general.alignment")) alignment_ = static_cast<size_t>(get("general.alignment").as_u64());
+    if (has("general.alignment")) {
+        const auto alignment = get("general.alignment").as_u64();
+        if (alignment > std::numeric_limits<size_t>::max())
+            throw std::runtime_error("GGUF alignment not representable");
+        alignment_ = static_cast<size_t>(alignment);
+    }
     if (alignment_ == 0 || (alignment_ & (alignment_ - 1))) throw std::runtime_error("GGUF alignment not a power of 2");
 
     struct Raw {
@@ -229,23 +235,42 @@ GGUFFile::GGUFFile(const std::string& path) : file_(std::make_unique<MappedFile>
         const uint32_t n_dims = c.read<uint32_t>();
         if (n_dims == 0 || n_dims > 4) throw std::runtime_error(r.name + ": bad n_dims");
         std::vector<int64_t> ne(n_dims);
-        for (auto& d : ne) d = static_cast<int64_t>(c.read<uint64_t>());
+        int64_t elements = 1;
+        for (auto& d : ne) {
+            const auto dim = c.read<uint64_t>();
+            if (dim == 0 || dim > static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / elements))
+                throw std::runtime_error(r.name + ": invalid tensor shape");
+            d = static_cast<int64_t>(dim);
+            elements *= d;
+        }
         r.shape.assign(ne.rbegin(), ne.rend());  // ggml ne[0] is fastest -> numpy last
         r.type = static_cast<GGMLType>(c.read<uint32_t>());
         r.offset = c.read<uint64_t>();
         raws.push_back(std::move(r));
     }
-    data_offset_ = c.pos() + (alignment_ - c.pos() % alignment_) % alignment_;
+    const size_t padding = (alignment_ - c.pos() % alignment_) % alignment_;
+    if (padding > file_->size() - c.pos()) throw std::runtime_error("GGUF data offset past end of file");
+    data_offset_ = c.pos() + padding;
 
     for (auto& r : raws) {
         TensorView v;
         v.name = r.name;
         v.type = r.type;
         v.shape = r.shape;
-        v.nbytes = type_nbytes(r.type, v.numel());
-        const size_t start = data_offset_ + static_cast<size_t>(r.offset);
         if (r.offset % alignment_) throw std::runtime_error(r.name + ": misaligned tensor offset");
-        if (start + v.nbytes > file_->size()) throw std::runtime_error(r.name + ": tensor data past end of file");
+        const auto data_size = file_->size() - data_offset_;
+        if (r.offset > data_size) throw std::runtime_error(r.name + ": tensor offset past end of file");
+        const size_t start = data_offset_ + static_cast<size_t>(r.offset);
+        // Validate the contiguous row, not just the total element count.
+        // Compare block counts against remaining bytes before multiplying.
+        const int64_t block_elements = is_quantized(r.type) ? QK : 1;
+        if (v.cols() % block_elements)
+            throw std::runtime_error(r.name + ": tensor row not a multiple of block width");
+        const auto block_bytes = type_nbytes(r.type, block_elements);
+        const auto blocks = static_cast<uint64_t>(v.numel() / block_elements);
+        if (blocks > (file_->size() - start) / block_bytes)
+            throw std::runtime_error(r.name + ": tensor data past end of file");
+        v.nbytes = static_cast<size_t>(blocks) * block_bytes;
         v.data = file_->data() + start;
         order_.push_back(r.name);
         tensors_[r.name] = std::move(v);
