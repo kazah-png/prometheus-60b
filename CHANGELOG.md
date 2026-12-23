@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Reject ambiguous GGUF header records: duplicate metadata keys or tensor
+  names, NUL bytes in identifiers, non-binary boolean encodings, and
+  alignment metadata with the wrong type. Check array element types and
+  minimum serialized lengths before allocating, including empty arrays.
+  Independent fixtures cover valid nested arrays and malformed records.
 - Validate GGUF tensor shapes, quantized row widths and full data extents
   before exposing views into an mmap. Reject truncated padding, invalid
   dimensions and out-of-range byte counts without relying on unchecked

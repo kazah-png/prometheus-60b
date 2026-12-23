@@ -358,6 +358,164 @@ static void test_gguf_tensor_extents(const fs::path& dir) {
     rejects({4}, GGMLType::F32, max - 31, 32);
 }
 
+// Independent GGUF v3 header only: no trained weights or inference.
+// Write scalar fields in little-endian order rather than sharing the loader.
+class HeaderFixture {
+public:
+    HeaderFixture(uint64_t tensors, uint64_t metadata) {
+        bytes_ = {'G', 'G', 'U', 'F'};
+        put(3, 4);
+        put(tensors, 8);
+        put(metadata, 8);
+    }
+
+    void put(uint64_t value, size_t width) {
+        for (size_t i = 0; i < width; ++i) bytes_.push_back(static_cast<uint8_t>(value >> (8 * i)));
+    }
+    void str(const std::string& value) {
+        put(value.size(), 8);
+        bytes_.insert(bytes_.end(), value.begin(), value.end());
+    }
+    void metadata(const std::string& key, GGUFValueType type) {
+        str(key);
+        put(static_cast<uint32_t>(type), 4);
+    }
+    void array(GGUFValueType type, uint64_t count) {
+        put(static_cast<uint32_t>(type), 4);
+        put(count, 8);
+    }
+    void tensor(const std::string& name, uint64_t offset) {
+        str(name);
+        put(1, 4); // n_dims
+        put(1, 8); // one F32 element
+        put(static_cast<uint32_t>(GGMLType::F32), 4);
+        put(offset, 8);
+    }
+    void write(const fs::path& path, size_t alignment = 32, size_t payload = 0) {
+        while (bytes_.size() % alignment) bytes_.push_back(0);
+        bytes_.resize(bytes_.size() + payload);
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes_.data()), static_cast<std::streamsize>(bytes_.size()));
+        if (!out) throw std::runtime_error("cannot write header fixture");
+    }
+
+private:
+    std::vector<uint8_t> bytes_;
+};
+
+static void test_gguf_header_records(const fs::path& dir) {
+    using T = GGUFValueType;
+    const auto path = dir / "header_records.gguf";
+    auto rejects = [&](HeaderFixture fixture, const std::string& reason, size_t payload = 0) {
+        fixture.write(path, 32, payload);
+        std::string error;
+        try {
+            GGUFFile f(path.string());
+        } catch (const std::runtime_error& ex) {
+            error = ex.what();
+        }
+        CHECK(error.find(reason) != std::string::npos);
+    };
+
+    // Valid typed arrays, including empty and nested arrays, preserve the
+    // distinction between a NUL in a string value and one in an identifier.
+    {
+        HeaderFixture h(2, 5);
+        h.metadata("general.alignment", T::UINT32);
+        h.put(64, 4);
+        h.metadata("example.enabled", T::BOOL);
+        h.put(1, 1);
+        h.metadata("example.empty", T::ARRAY);
+        h.array(T::UINT16, 0);
+        h.metadata("example.words", T::ARRAY);
+        h.array(T::STRING, 2);
+        h.str("");
+        h.str(std::string("a\0b", 3));
+        h.metadata("example.nested", T::ARRAY);
+        h.array(T::ARRAY, 2);
+        h.array(T::BOOL, 2);
+        h.put(0, 1);
+        h.put(1, 1);
+        h.array(T::UINT64, 1);
+        h.put(0x0123456789abcdefull, 8);
+        h.tensor("second", 64);
+        h.tensor("first", 0);
+        h.write(path, 64, 68);
+        GGUFFile f(path.string());
+        CHECK(f.alignment() == 64 && f.metadata().size() == 5);
+        CHECK(f.get("example.enabled").as_u64() == 1);
+        CHECK(f.get("example.empty").as_array().empty());
+        const auto& words = f.get("example.words").as_array();
+        CHECK(words.size() == 2 && words[0].as_str().empty());
+        CHECK(words[1].as_str() == std::string("a\0b", 3));
+        const auto& nested = f.get("example.nested").as_array();
+        CHECK(nested[0].as_array()[0].as_u64() == 0);
+        CHECK(nested[0].as_array()[1].as_u64() == 1);
+        CHECK(nested[1].as_array()[0].as_u64() == 0x0123456789abcdefull);
+        CHECK(f.tensor_order() == std::vector<std::string>({"second", "first"}));
+        CHECK(f.tensor("second").data - f.tensor("first").data == 64);
+        CHECK(f.bytes_by_type().at("F32") == 8);
+    }
+
+    {
+        HeaderFixture h(0, 2);
+        h.metadata("example.value", T::UINT32);
+        h.put(1, 4);
+        h.metadata("example.value", T::UINT32);
+        h.put(2, 4);
+        rejects(h, "duplicate metadata key");
+    }
+    {
+        HeaderFixture h(0, 1);
+        h.metadata(std::string("example\0key", 11), T::UINT8);
+        h.put(0, 1);
+        rejects(h, "NUL in metadata key");
+    }
+    {
+        HeaderFixture h(2, 0);
+        h.tensor("same", 0);
+        h.tensor("same", 32);
+        rejects(h, "duplicate tensor name", 36);
+    }
+    {
+        HeaderFixture h(1, 0);
+        h.tensor(std::string("a\0b", 3), 0);
+        rejects(h, "NUL in tensor name", 4);
+    }
+    for (auto type : {T::UINT64, T::INT32, T::UINT16}) {
+        HeaderFixture h(0, 1);
+        h.metadata("general.alignment", type);
+        h.put(32, type == T::UINT64 ? 8 : type == T::INT32 ? 4 : 2);
+        rejects(h, "alignment must be UINT32");
+    }
+    for (uint8_t v : {2, 255}) {
+        HeaderFixture h(0, 1);
+        h.metadata("example.bool", T::BOOL);
+        h.put(v, 1);
+        rejects(h, "invalid GGUF bool");
+        HeaderFixture a(0, 1);
+        a.metadata("example.bools", T::ARRAY);
+        a.array(T::BOOL, 2);
+        a.put(1, 1);
+        a.put(v, 1);
+        rejects(a, "invalid GGUF bool");
+    }
+    {
+        HeaderFixture h(0, 1);
+        h.metadata("example.empty", T::ARRAY);
+        h.array(static_cast<T>(99), 0);
+        rejects(h, "unknown GGUF value type");
+    }
+    // Even the minimum encoded item sizes must fit before reserving
+    // the vector. A small fixture claims more items than it contains.
+    for (auto type : {T::UINT8, T::UINT16, T::UINT32, T::FLOAT64, T::STRING, T::ARRAY}) {
+        HeaderFixture h(0, 1);
+        h.metadata("example.items", T::ARRAY);
+        h.array(type, 256);
+        rejects(h, "GGUF array exceeds remaining bytes");
+    }
+}
+
 static void test_synthetic_model(const fs::path& dir) {
     for (GGMLType t : {GGMLType::F32, GGMLType::Q8_0, GGMLType::Q4_0}) {
         const std::string path = (dir / (std::string("synthetic_") + type_name(t) + ".gguf")).string();
@@ -469,6 +627,7 @@ int main() {
         {"kv_cache", test_kv_cache},
         {"lru_cache", test_lru_cache},
         {"gguf_tensor_extents", [&] { test_gguf_tensor_extents(dir); }},
+        {"gguf_header_records", [&] { test_gguf_header_records(dir); }},
         {"synthetic_model", [&] { test_synthetic_model(dir); }},
         {"cuda", [&] { test_cuda(dir); }},
     };

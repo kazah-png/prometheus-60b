@@ -156,6 +156,7 @@ public:
         return s;
     }
     size_t pos() const { return pos_; }
+    size_t remaining() const { return size_ - pos_; }
 
 private:
     void need(size_t n) const {
@@ -165,6 +166,26 @@ private:
     size_t size_;
     size_t pos_ = 0;
 };
+
+// Minimum serialized width, including prefixes for variable-length values.
+size_t min_value_bytes(GGUFValueType t) {
+    switch (t) {
+        case GGUFValueType::UINT8:
+        case GGUFValueType::INT8:
+        case GGUFValueType::BOOL: return 1;
+        case GGUFValueType::UINT16:
+        case GGUFValueType::INT16: return 2;
+        case GGUFValueType::UINT32:
+        case GGUFValueType::INT32:
+        case GGUFValueType::FLOAT32: return 4;
+        case GGUFValueType::UINT64:
+        case GGUFValueType::INT64:
+        case GGUFValueType::FLOAT64:
+        case GGUFValueType::STRING: return 8;
+        case GGUFValueType::ARRAY: return 12;
+    }
+    throw std::runtime_error("unknown GGUF value type " + std::to_string(static_cast<uint32_t>(t)));
+}
 
 GGUFValue read_value(Cursor& c, GGUFValueType t, int depth = 0) {
     if (depth > 4) throw std::runtime_error("GGUF arrays nested too deeply");
@@ -178,7 +199,12 @@ GGUFValue read_value(Cursor& c, GGUFValueType t, int depth = 0) {
         case GGUFValueType::UINT32: out.v = static_cast<uint64_t>(c.read<uint32_t>()); break;
         case GGUFValueType::INT32: out.v = static_cast<int64_t>(c.read<int32_t>()); break;
         case GGUFValueType::FLOAT32: out.v = static_cast<double>(c.read<float>()); break;
-        case GGUFValueType::BOOL: out.v = c.read<uint8_t>() != 0; break;
+        case GGUFValueType::BOOL: {
+            const auto v = c.read<uint8_t>();
+            if (v > 1) throw std::runtime_error("invalid GGUF bool");
+            out.v = v == 1;
+            break;
+        }
         case GGUFValueType::STRING: out.v = c.read_string(); break;
         case GGUFValueType::UINT64: out.v = c.read<uint64_t>(); break;
         case GGUFValueType::INT64: out.v = c.read<int64_t>(); break;
@@ -187,6 +213,10 @@ GGUFValue read_value(Cursor& c, GGUFValueType t, int depth = 0) {
             const auto et = static_cast<GGUFValueType>(c.read<uint32_t>());
             const uint64_t n = c.read<uint64_t>();
             if (n > (1ull << 26)) throw std::runtime_error("GGUF array too large");
+            // Validate even an empty array's element type, and bound the
+            // allocation by the minimum bytes remaining in the mapping.
+            if (n > c.remaining() / min_value_bytes(et))
+                throw std::runtime_error("GGUF array exceeds remaining bytes");
             std::vector<GGUFValue> items;
             items.reserve(static_cast<size_t>(n));
             for (uint64_t i = 0; i < n; ++i) items.push_back(read_value(c, et, depth + 1));
@@ -211,11 +241,16 @@ GGUFFile::GGUFFile(const std::string& path) : file_(std::make_unique<MappedFile>
 
     for (uint64_t i = 0; i < n_kv; ++i) {
         std::string key = c.read_string();
+        if (key.find('\0') != std::string::npos) throw std::runtime_error("NUL in metadata key");
+        if (metadata_.contains(key)) throw std::runtime_error("duplicate metadata key " + key);
         const auto t = static_cast<GGUFValueType>(c.read<uint32_t>());
-        metadata_[key] = read_value(c, t);
+        metadata_.emplace(std::move(key), read_value(c, t));
     }
     if (has("general.alignment")) {
-        const auto alignment = get("general.alignment").as_u64();
+        const auto& value = get("general.alignment");
+        if (value.type != GGUFValueType::UINT32)
+            throw std::runtime_error("GGUF alignment must be UINT32");
+        const auto alignment = value.as_u64();
         if (alignment > std::numeric_limits<size_t>::max())
             throw std::runtime_error("GGUF alignment not representable");
         alignment_ = static_cast<size_t>(alignment);
@@ -232,6 +267,7 @@ GGUFFile::GGUFFile(const std::string& path) : file_(std::make_unique<MappedFile>
     for (uint64_t i = 0; i < n_tensors; ++i) {
         Raw r;
         r.name = c.read_string();
+        if (r.name.find('\0') != std::string::npos) throw std::runtime_error("NUL in tensor name");
         const uint32_t n_dims = c.read<uint32_t>();
         if (n_dims == 0 || n_dims > 4) throw std::runtime_error(r.name + ": bad n_dims");
         std::vector<int64_t> ne(n_dims);
@@ -253,6 +289,7 @@ GGUFFile::GGUFFile(const std::string& path) : file_(std::make_unique<MappedFile>
     data_offset_ = c.pos() + padding;
 
     for (auto& r : raws) {
+        if (tensors_.contains(r.name)) throw std::runtime_error("duplicate tensor name " + r.name);
         TensorView v;
         v.name = r.name;
         v.type = r.type;
@@ -273,7 +310,7 @@ GGUFFile::GGUFFile(const std::string& path) : file_(std::make_unique<MappedFile>
         v.nbytes = static_cast<size_t>(blocks) * block_bytes;
         v.data = file_->data() + start;
         order_.push_back(r.name);
-        tensors_[r.name] = std::move(v);
+        tensors_.emplace(r.name, std::move(v));
     }
 }
 

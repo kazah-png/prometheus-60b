@@ -49,6 +49,19 @@ descriptors, not model authenticity. The C++ regression suite exercises
 small independent GGUF fixtures, including an exact end-of-file boundary
 and rejected truncated or inconsistent descriptors.
 
+The header reader also rejects duplicate metadata keys and tensor names
+rather than allowing one record to overwrite another. It distinguishes
+NUL bytes in identifiers (rejected) from NUL bytes in string values
+(preserved). Boolean fields must be 0 or 1; `general.alignment`, if
+present, must be UINT32 and satisfy the existing power-of-two check.
+Array element types are checked even for zero elements, and the minimum
+encoded size must fit the remaining mapped bytes before the vector is
+reserved. This follows the [GGUF v3 format](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md)
+within the reader's existing size and nesting limits. The fixtures
+verify acceptance of empty and nested arrays, preservation of descriptor
+order and rejection of malformed records; these checks do not certify
+weights or replace a full format validator.
+
 ### What runs where today
 
 | computation | device |
