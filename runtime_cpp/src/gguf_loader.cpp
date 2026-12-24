@@ -189,6 +189,44 @@ bool valid_metadata_key(const std::string& key) {
     return !need_alnum;
 }
 
+// RFC 3629 UTF-8 scalar sequences only. Validate identifiers without
+// normalizing, replacing or changing any bytes. Metadata string values
+// keep their existing byte-preserving behavior (e.g. token fragments).
+bool valid_tensor_name_utf8(const std::string& name) {
+    size_t i = 0;
+    while (i < name.size()) {
+        const auto lead = static_cast<uint8_t>(name[i++]);
+        if (lead <= 0x7f) continue;
+        size_t remaining;
+        uint32_t cp;
+        uint32_t minimum;
+        if (lead >= 0xc2 && lead <= 0xdf) {
+            remaining = 1;
+            cp = lead & 0x1f;
+            minimum = 0x80;
+        } else if (lead >= 0xe0 && lead <= 0xef) {
+            remaining = 2;
+            cp = lead & 0x0f;
+            minimum = 0x800;
+        } else if (lead >= 0xf0 && lead <= 0xf4) {
+            remaining = 3;
+            cp = lead & 0x07;
+            minimum = 0x10000;
+        } else {
+            return false;
+        }
+        if (remaining > name.size() - i) return false;
+        for (size_t j = 0; j < remaining; ++j) {
+            const auto next = static_cast<uint8_t>(name[i++]);
+            if ((next & 0xc0) != 0x80) return false;
+            cp = (cp << 6) | (next & 0x3f);
+        }
+        if (cp < minimum || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff))
+            return false;
+    }
+    return true;
+}
+
 // Minimum serialized width, including prefixes for variable-length values.
 size_t min_value_bytes(GGUFValueType t) {
     switch (t) {
@@ -292,6 +330,7 @@ GGUFFile::GGUFFile(const std::string& path) : file_(std::make_unique<MappedFile>
         r.name = c.read_string(MAX_TENSOR_NAME_BYTES, "GGUF tensor name too long");
         if (r.name.empty()) throw std::runtime_error("empty GGUF tensor name");
         if (r.name.find('\0') != std::string::npos) throw std::runtime_error("NUL in tensor name");
+        if (!valid_tensor_name_utf8(r.name)) throw std::runtime_error("invalid UTF-8 in GGUF tensor name");
         const uint32_t n_dims = c.read<uint32_t>();
         if (n_dims == 0 || n_dims > 4) throw std::runtime_error(r.name + ": bad n_dims");
         std::vector<int64_t> ne(n_dims);

@@ -7,6 +7,10 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Require valid UTF-8 scalar encodings in GGUF tensor names without
+  normalizing identifiers or changing string-valued metadata. Independent
+  fixtures cover 1,025 accepted names and 306 malformed sequence placements,
+  including truncated, overlong and surrogate encodings.
 - Enforce GGUF v3's metadata-key and tensor-name byte limits before copying
   identifier strings. Reject empty, malformed hierarchical ASCII metadata keys
   and empty tensor names, while preserving numeric key components and

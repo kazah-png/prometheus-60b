@@ -592,6 +592,95 @@ static void test_gguf_identifier_bounds(const fs::path& dir) {
     }
 }
 
+// Independent scalar-to-UTF-8 fixture encoder. Only legal code points
+// are supplied here; malformed byte sequences are constructed separately.
+static std::string utf8_fixture(uint32_t scalar) {
+    std::string result;
+    size_t width = scalar < 0x80 ? 1 : scalar < 0x800 ? 2 : scalar < 0x10000 ? 3 : 4;
+    result.resize(width);
+    for (size_t i = width; i > 1; --i) {
+        result[i - 1] = static_cast<char>(0x80 | (scalar & 0x3f));
+        scalar >>= 6;
+    }
+    const uint32_t prefix = width == 1 ? 0 : width == 2 ? 0xc0 : width == 3 ? 0xe0 : 0xf0;
+    result[0] = static_cast<char>(prefix | scalar);
+    return result;
+}
+
+static void test_gguf_tensor_name_utf8(const fs::path& dir) {
+    using T = GGUFValueType;
+    const auto path = dir / "tensor_name_utf8.gguf";
+    std::vector<uint32_t> scalars = {1, 0x7f, 0x80, 0x7ff, 0x800, 0xd7ff,
+        0xe000, 0xffff, 0x10000, 0x10ffff, 0xfeff, 0xfdd0};
+    std::mt19937 rng(812);
+    while (scalars.size() < 1024) {
+        const uint32_t scalar = rng() % 0x110000;
+        if (scalar != 0 && !(scalar >= 0xd800 && scalar <= 0xdfff))
+            scalars.push_back(scalar);
+    }
+    std::vector<std::string> names;
+    for (size_t i = 0; i < scalars.size(); ++i)
+        names.push_back("fixture." + std::to_string(i) + "." + utf8_fixture(scalars[i]));
+    std::string max_name;
+    for (int i = 0; i < 16; ++i) max_name += utf8_fixture(0x10ffff);
+    names.push_back(max_name);
+    {
+        // String-valued metadata is still byte-preserving, even for
+        // tokenizer-like byte fragments and arrays containing NUL.
+        const std::string opaque("\xff\xc0\0\x80", 4);
+        HeaderFixture h(names.size(), 2);
+        h.metadata("fixture.bytes", T::STRING);
+        h.str(opaque);
+        h.metadata("fixture.array", T::ARRAY);
+        h.array(T::STRING, 2);
+        h.str(opaque);
+        h.str("");
+        for (size_t i = 0; i < names.size(); ++i) h.tensor(names[i], 32 * i);
+        h.write(path, 32, 32 * (names.size() - 1) + 4);
+        GGUFFile f(path.string());
+        CHECK(f.tensor_order() == names);
+        CHECK(f.get("fixture.bytes").as_str() == opaque);
+        CHECK(f.get("fixture.array").as_array().size() == 2);
+        CHECK(f.get("fixture.array").as_array()[0].as_str() == opaque);
+        CHECK(f.get("fixture.array").as_array()[1].as_str().empty());
+        for (const auto& name : names) {
+            CHECK(f.tensor(name).name == name);
+            CHECK(f.tensor(name).nbytes == 4);
+        }
+    }
+
+    // Isolated continuation bytes, illegal leads, incomplete sequences,
+    // ASCII where continuation is required, overlong forms, UTF-16
+    // surrogate encodings and values above U+10FFFF.
+    std::vector<std::string> bad = {
+        "\x80", "\xbf", "\xc0\x80", "\xc1\xbf", "\xc2",
+        "\xc2" "A", "\xdf\xc0", "\xe0", "\xe0\xa0", "\xe0\x9f\xbf",
+        "\xe1\x80", "\xe1\x80" "B", "\xed\xa0\x80", "\xed\xbf\xbf",
+        "\xef\xbf", "\xf0", "\xf0\x90", "\xf0\x90\x80",
+        "\xf0\x8f\xbf\xbf", "\xf1\x80\x80" "C", "\xf4\x90\x80\x80",
+        "\xf4\xbf\xbf\xbf", "\xf5\x80\x80\x80", "\xf8\x88\x80\x80\x80",
+        "\xfc\x84\x80\x80\x80\x80", "\xfe", "\xff"
+    };
+    for (uint32_t byte = 0x80; byte <= 0xbf; ++byte)
+        bad.emplace_back(1, static_cast<char>(byte));
+    for (uint32_t byte = 0xf5; byte <= 0xff; ++byte)
+        bad.emplace_back(1, static_cast<char>(byte));
+    for (const auto& bytes : bad) {
+        for (const auto& name : {bytes, "prefix." + bytes, "prefix." + bytes + ".suffix"}) {
+            HeaderFixture h(1, 0);
+            h.tensor(name, 0);
+            h.write(path, 32, 4);
+            std::string error;
+            try {
+                GGUFFile f(path.string());
+            } catch (const std::runtime_error& ex) {
+                error = ex.what();
+            }
+            CHECK(error.find("invalid UTF-8 in GGUF tensor name") != std::string::npos);
+        }
+    }
+}
+
 static void test_synthetic_model(const fs::path& dir) {
     for (GGMLType t : {GGMLType::F32, GGMLType::Q8_0, GGMLType::Q4_0}) {
         const std::string path = (dir / (std::string("synthetic_") + type_name(t) + ".gguf")).string();
@@ -705,6 +794,7 @@ int main() {
         {"gguf_tensor_extents", [&] { test_gguf_tensor_extents(dir); }},
         {"gguf_header_records", [&] { test_gguf_header_records(dir); }},
         {"gguf_identifier_bounds", [&] { test_gguf_identifier_bounds(dir); }},
+        {"gguf_tensor_name_utf8", [&] { test_gguf_tensor_name_utf8(dir); }},
         {"synthetic_model", [&] { test_synthetic_model(dir); }},
         {"cuda", [&] { test_cuda(dir); }},
     };

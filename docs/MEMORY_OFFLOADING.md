@@ -56,8 +56,15 @@ NUL bytes in identifiers (rejected) from NUL bytes in string values
 their strings and require nonempty lowercase ASCII alphanumeric runs
 separated by underscores or dots, including numeric components such as
 `general.base_model.0.name`. Tensor names must contain 1–64 encoded bytes;
-multibyte names use the byte count, not the character count. String values
-keep their existing length limit and are not subject to identifier syntax.
+multibyte names use the byte count, not the character count. Names must
+also contain complete [RFC 3629 UTF-8](https://www.rfc-editor.org/rfc/rfc3629)
+scalar encodings, excluding overlong sequences, surrogate encodings and
+code points beyond U+10FFFF. Valid bytes are retained exactly, without
+normalization. String values keep their existing length limit and
+byte-preserving behavior, including opaque token fragments; this is
+identifier validation, not a strict UTF-8 check of the entire container.
+Independent fixtures cover 1,025 valid names, including a 64-byte name of
+four-byte scalars, and 306 malformed sequence placements.
 Boolean fields must be 0 or 1; `general.alignment`, if
 present, must be UINT32 and satisfy the existing power-of-two check.
 Array element types are checked even for zero elements, and the minimum
