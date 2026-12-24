@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Enforce GGUF v3's metadata-key and tensor-name byte limits before copying
+  identifier strings. Reject empty, malformed hierarchical ASCII metadata keys
+  and empty tensor names, while preserving numeric key components and
+  arbitrary existing string values. Independent fixtures exercise the exact
+  length boundaries, oversized prefixes, and malformed names.
 - Reject ambiguous GGUF header records: duplicate metadata keys or tensor
   names, NUL bytes in identifiers, non-binary boolean encodings, and
   alignment metadata with the wrong type. Check array element types and

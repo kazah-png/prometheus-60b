@@ -516,6 +516,82 @@ static void test_gguf_header_records(const fs::path& dir) {
     }
 }
 
+static void test_gguf_identifier_bounds(const fs::path& dir) {
+    using T = GGUFValueType;
+    const auto path = dir / "identifier_bounds.gguf";
+    auto rejects = [&](HeaderFixture fixture, const std::string& reason, size_t payload = 0) {
+        fixture.write(path, 32, payload);
+        std::string error;
+        try {
+            GGUFFile f(path.string());
+        } catch (const std::runtime_error& ex) {
+            error = ex.what();
+        }
+        CHECK(error.find(reason) != std::string::npos);
+    };
+
+    // The string limits are measured in encoded bytes, not characters.
+    // Numeric path components occur in standard keys such as base_model.0.name.
+    const std::string max_key(65535, 'a');
+    std::string max_name;
+    for (int i = 0; i < 32; ++i) max_name += "\xc3\xa9";
+    {
+        HeaderFixture h(2, 3);
+        h.metadata(max_key, T::UINT8);
+        h.put(42, 1);
+        h.metadata("general.base_model.0.name", T::STRING);
+        h.str(std::string("Example\0Name", 12));
+        h.metadata("example.word_2", T::UINT16);
+        h.put(65535, 2);
+        h.tensor(max_name, 32);
+        h.tensor(std::string(64, 'x'), 0);
+        h.write(path, 32, 36);
+        GGUFFile f(path.string());
+        CHECK(f.get(max_key).as_u64() == 42);
+        CHECK(f.get("general.base_model.0.name").as_str() == std::string("Example\0Name", 12));
+        CHECK(f.get("example.word_2").as_u64() == 65535);
+        CHECK(f.tensor_order() == std::vector<std::string>({max_name, std::string(64, 'x')}));
+        CHECK(f.bytes_by_type().at("F32") == 8);
+    }
+
+    for (const std::string key : {"", ".example", "example.", "example..key",
+                                  "Example.key", "example.key-name", "example.key name",
+                                  "example._key", "example.key_", "example.key__value",
+                                  "example.\xc3\xa9", "example.\n"}) {
+        HeaderFixture h(0, 1);
+        h.metadata(key, T::UINT8);
+        h.put(1, 1);
+        rejects(h, "invalid GGUF metadata key");
+    }
+    {
+        HeaderFixture h(0, 1);
+        h.metadata(std::string(65536, 'a'), T::UINT8);
+        h.put(1, 1);
+        rejects(h, "GGUF metadata key too long");
+    }
+    {
+        HeaderFixture h(0, 1);
+        // An oversized claimed key length is rejected before reading its bytes.
+        h.put(65536, 8);
+        rejects(h, "GGUF metadata key too long");
+    }
+    for (const std::string& name : {std::string(65, 'x'), max_name + "x"}) {
+        HeaderFixture h(1, 0);
+        h.tensor(name, 0);
+        rejects(h, "GGUF tensor name too long", 4);
+    }
+    {
+        HeaderFixture h(1, 0);
+        h.put(65, 8);
+        rejects(h, "GGUF tensor name too long");
+    }
+    {
+        HeaderFixture h(1, 0);
+        h.tensor("", 0);
+        rejects(h, "empty GGUF tensor name", 4);
+    }
+}
+
 static void test_synthetic_model(const fs::path& dir) {
     for (GGMLType t : {GGMLType::F32, GGMLType::Q8_0, GGMLType::Q4_0}) {
         const std::string path = (dir / (std::string("synthetic_") + type_name(t) + ".gguf")).string();
@@ -628,6 +704,7 @@ int main() {
         {"lru_cache", test_lru_cache},
         {"gguf_tensor_extents", [&] { test_gguf_tensor_extents(dir); }},
         {"gguf_header_records", [&] { test_gguf_header_records(dir); }},
+        {"gguf_identifier_bounds", [&] { test_gguf_identifier_bounds(dir); }},
         {"synthetic_model", [&] { test_synthetic_model(dir); }},
         {"cuda", [&] { test_cuda(dir); }},
     };

@@ -147,9 +147,10 @@ public:
         pos_ += sizeof(T);
         return v;
     }
-    std::string read_string() {
+    std::string read_string(uint64_t max_bytes = 1ull << 30,
+                            const char* length_error = "GGUF string too long (corrupt file?)") {
         const uint64_t n = read<uint64_t>();
-        if (n > (1ull << 30)) throw std::runtime_error("GGUF string too long (corrupt file?)");
+        if (n > max_bytes) throw std::runtime_error(length_error);
         need(static_cast<size_t>(n));
         std::string s(reinterpret_cast<const char*>(base_ + pos_), static_cast<size_t>(n));
         pos_ += static_cast<size_t>(n);
@@ -166,6 +167,27 @@ private:
     size_t size_;
     size_t pos_ = 0;
 };
+
+// GGUF v3 identifiers have smaller byte limits than string values.
+// A metadata key consists of dot-separated lower_snake_case components;
+// numeric components (e.g. general.base_model.0.name) are permitted.
+constexpr uint64_t MAX_METADATA_KEY_BYTES = 65535;
+constexpr uint64_t MAX_TENSOR_NAME_BYTES = 64;
+
+bool valid_metadata_key(const std::string& key) {
+    bool need_alnum = true;
+    for (unsigned char ch : key) {
+        const bool alnum = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+        if (alnum) {
+            need_alnum = false;
+        } else if ((ch == '.' || ch == '_') && !need_alnum) {
+            need_alnum = true;
+        } else {
+            return false;
+        }
+    }
+    return !need_alnum;
+}
 
 // Minimum serialized width, including prefixes for variable-length values.
 size_t min_value_bytes(GGUFValueType t) {
@@ -240,8 +262,9 @@ GGUFFile::GGUFFile(const std::string& path) : file_(std::make_unique<MappedFile>
     if (n_tensors > (1ull << 24) || n_kv > (1ull << 20)) throw std::runtime_error("GGUF counts implausible");
 
     for (uint64_t i = 0; i < n_kv; ++i) {
-        std::string key = c.read_string();
+        std::string key = c.read_string(MAX_METADATA_KEY_BYTES, "GGUF metadata key too long");
         if (key.find('\0') != std::string::npos) throw std::runtime_error("NUL in metadata key");
+        if (!valid_metadata_key(key)) throw std::runtime_error("invalid GGUF metadata key");
         if (metadata_.contains(key)) throw std::runtime_error("duplicate metadata key " + key);
         const auto t = static_cast<GGUFValueType>(c.read<uint32_t>());
         metadata_.emplace(std::move(key), read_value(c, t));
@@ -266,7 +289,8 @@ GGUFFile::GGUFFile(const std::string& path) : file_(std::make_unique<MappedFile>
     std::vector<Raw> raws;
     for (uint64_t i = 0; i < n_tensors; ++i) {
         Raw r;
-        r.name = c.read_string();
+        r.name = c.read_string(MAX_TENSOR_NAME_BYTES, "GGUF tensor name too long");
+        if (r.name.empty()) throw std::runtime_error("empty GGUF tensor name");
         if (r.name.find('\0') != std::string::npos) throw std::runtime_error("NUL in tensor name");
         const uint32_t n_dims = c.read<uint32_t>();
         if (n_dims == 0 || n_dims > 4) throw std::runtime_error(r.name + ": bad n_dims");

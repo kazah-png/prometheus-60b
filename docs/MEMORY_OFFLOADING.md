@@ -52,7 +52,13 @@ and rejected truncated or inconsistent descriptors.
 The header reader also rejects duplicate metadata keys and tensor names
 rather than allowing one record to overwrite another. It distinguishes
 NUL bytes in identifiers (rejected) from NUL bytes in string values
-(preserved). Boolean fields must be 0 or 1; `general.alignment`, if
+(preserved). Metadata keys are limited to 65,535 bytes before allocating
+their strings and require nonempty lowercase ASCII alphanumeric runs
+separated by underscores or dots, including numeric components such as
+`general.base_model.0.name`. Tensor names must contain 1–64 encoded bytes;
+multibyte names use the byte count, not the character count. String values
+keep their existing length limit and are not subject to identifier syntax.
+Boolean fields must be 0 or 1; `general.alignment`, if
 present, must be UINT32 and satisfy the existing power-of-two check.
 Array element types are checked even for zero elements, and the minimum
 encoded size must fit the remaining mapped bytes before the vector is
