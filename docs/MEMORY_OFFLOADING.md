@@ -49,6 +49,21 @@ descriptors, not model authenticity. The C++ regression suite exercises
 small independent GGUF fixtures, including an exact end-of-file boundary
 and rejected truncated or inconsistent descriptors.
 
+The complete descriptor inventory must also describe disjoint tensor
+payloads. After the individual bounds checks, a private offset-ordered
+scan rejects equal-start, nested or partially overlapping data spans.
+Public descriptor order, aligned gaps and exact end-of-file payloads
+remain supported; padding bytes are not counted as tensor data. This
+is consistent with the separate aligned data in the
+[GGUF format](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md)
+and the [reference reader](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/gguf.cpp),
+which imposes an even stricter sequential layout. The reader does not
+introduce that extra restriction on ordering or contiguity here.
+An independent byte-occupancy oracle covers 391 header layouts over
+32-, 64- and 128-byte alignments and F32, F16, Q4_0 and Q8_0 payloads.
+Accepted fixtures check original order, shapes, byte accounting and
+exact mapped bytes; only inert synthetic data is used.
+
 The header reader also rejects duplicate metadata keys and tensor names
 rather than allowing one record to overwrite another. It distinguishes
 NUL bytes in identifiers (rejected) from NUL bytes in string values

@@ -1,4 +1,5 @@
 // Unit tests for the C++ runtime (no external framework; registered with CTest).
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -385,15 +386,25 @@ public:
         put(count, 8);
     }
     void tensor(const std::string& name, uint64_t offset) {
+        tensor(name, offset, GGMLType::F32, {1});
+    }
+    void tensor(const std::string& name, uint64_t offset, GGMLType type,
+                const std::vector<uint64_t>& dims) {
         str(name);
-        put(1, 4); // n_dims
-        put(1, 8); // one F32 element
-        put(static_cast<uint32_t>(GGMLType::F32), 4);
+        put(dims.size(), 4);
+        for (auto dim : dims) put(dim, 8); // ggml dimension order
+        put(static_cast<uint32_t>(type), 4);
         put(offset, 8);
     }
-    void write(const fs::path& path, size_t alignment = 32, size_t payload = 0) {
+    void write(const fs::path& path, size_t alignment = 32, size_t payload = 0,
+               bool patterned = false) {
         while (bytes_.size() % alignment) bytes_.push_back(0);
-        bytes_.resize(bytes_.size() + payload);
+        const size_t start = bytes_.size();
+        bytes_.resize(start + payload);
+        if (patterned) {
+            for (size_t i = 0; i < payload; ++i)
+                bytes_[start + i] = static_cast<uint8_t>(i * 73 + i / 251 + 19);
+        }
         std::ofstream out(path, std::ios::binary);
         out.write(reinterpret_cast<const char*>(bytes_.data()), static_cast<std::streamsize>(bytes_.size()));
         if (!out) throw std::runtime_error("cannot write header fixture");
@@ -681,6 +692,126 @@ static void test_gguf_tensor_name_utf8(const fs::path& dir) {
     }
 }
 
+// Whole inventory validation, independent of descriptor order. Payloads
+// are inert bytes, with expected lengths from the public block layout.
+static void test_gguf_disjoint_tensor_extents(const fs::path& dir) {
+    const auto path = dir / "disjoint_extents.gguf";
+    struct Extent {
+        std::string name;
+        GGMLType type;
+        uint64_t cols;
+        uint64_t rows;
+        size_t offset;
+        size_t bytes;
+    };
+    auto make = [](const std::string& name, GGMLType type, uint64_t cols,
+                   uint64_t rows, size_t offset) -> Extent {
+        size_t bytes = 0;
+        switch (type) {
+            case GGMLType::F32: bytes = cols * rows * 4; break;
+            case GGMLType::F16: bytes = cols * rows * 2; break;
+            case GGMLType::Q4_0: bytes = (cols / 32) * rows * 18; break;
+            case GGMLType::Q8_0: bytes = (cols / 32) * rows * 34; break;
+        }
+        return {name, type, cols, rows, offset, bytes};
+    };
+    size_t accepted = 0, rejected = 0;
+    auto check_layout = [&](const std::vector<Extent>& extents, size_t alignment) {
+        size_t payload = 0;
+        for (const auto& e : extents) payload = std::max(payload, e.offset + e.bytes);
+        // Oracle marks individual payload bytes, rather than sorting and
+        // comparing interval endpoints as the reader does.
+        std::vector<bool> used(payload, false);
+        bool overlap = false;
+        HeaderFixture h(extents.size(), 1);
+        h.metadata("general.alignment", GGUFValueType::UINT32);
+        h.put(alignment, 4);
+        std::vector<std::string> names;
+        std::map<std::string, size_t> bytes_by_type;
+        for (const auto& e : extents) {
+            h.tensor(e.name, e.offset, e.type, {e.cols, e.rows});
+            names.push_back(e.name);
+            bytes_by_type[type_name(e.type)] += e.bytes;
+            for (size_t i = e.offset; i < e.offset + e.bytes; ++i) {
+                if (used[i]) overlap = true;
+                used[i] = true;
+            }
+        }
+        h.write(path, alignment, payload, true);
+        if (overlap) {
+            ++rejected;
+            std::string error;
+            try {
+                GGUFFile f(path.string());
+            } catch (const std::runtime_error& ex) {
+                error = ex.what();
+            }
+            CHECK(error.find("overlapping tensor data") != std::string::npos);
+            return;
+        }
+        ++accepted;
+        GGUFFile f(path.string());
+        CHECK(f.tensor_order() == names);
+        CHECK(f.bytes_by_type() == bytes_by_type);
+        CHECK(f.alignment() == alignment);
+        CHECK(f.file_size() - f.data_offset() == payload);
+        for (const auto& e : extents) {
+            const auto& view = f.tensor(e.name);
+            CHECK(view.type == e.type);
+            CHECK(view.shape == std::vector<int64_t>({static_cast<int64_t>(e.rows),
+                                                      static_cast<int64_t>(e.cols)}));
+            CHECK(view.nbytes == e.bytes);
+            bool exact = view.nbytes == e.bytes;
+            for (size_t i = 0; exact && i < e.bytes; ++i) {
+                const size_t at = e.offset + i;
+                exact = view.data[i] == static_cast<uint8_t>(at * 73 + at / 251 + 19);
+            }
+            CHECK(exact);
+        }
+    };
+    const auto f32 = GGMLType::F32, f16 = GGMLType::F16;
+    const auto q4 = GGMLType::Q4_0, q8 = GGMLType::Q8_0;
+    // Equal starts, nested payload, and partial overlap of differently
+    // sized encodings, including descriptors listed in reverse order.
+    check_layout({make("a", f32, 8, 1, 0), make("b", f32, 8, 1, 0)}, 32);
+    check_layout({make("b", q4, 32, 1, 32), make("a", f32, 32, 1, 0)}, 32);
+    check_layout({make("a", f16, 32, 1, 0), make("b", q8, 64, 1, 32)}, 32);
+    check_layout({make("b", q8, 64, 1, 32), make("a", f16, 32, 1, 0)}, 32);
+    // Exact contact, padded gap, reordered records, and exact EOF.
+    check_layout({make("right", q4, 32, 1, 32), make("left", f32, 8, 1, 0)}, 32);
+    check_layout({make("end", q8, 32, 1, 192), make("start", q4, 32, 1, 32),
+                  make("middle", f16, 9, 1, 128)}, 32);
+    check_layout({}, 64);
+    const GGMLType types[] = {f32, f16, q4, q8};
+    std::mt19937 rng(0x47475546);
+    for (size_t alignment : {size_t{32}, size_t{64}, size_t{128}}) {
+        for (int trial = 0; trial < 128; ++trial) {
+            std::vector<Extent> extents;
+            size_t cursor = 0;
+            const size_t count = 2 + rng() % 9;
+            for (size_t i = 0; i < count; ++i) {
+                const auto type = types[rng() % 4];
+                const uint64_t cols = (type == q4 || type == q8) ?
+                    (1 + rng() % 4) * 32 : 1 + rng() % 40;
+                const uint64_t rows = 1 + rng() % 4;
+                // Half are constructed without overlap, half are
+                // unconstrained aligned intervals. Shuffle both.
+                const size_t offset = trial % 2 ? alignment * (rng() % 16)
+                    : cursor + alignment * (rng() % 3);
+                extents.push_back(make("tensor." + std::to_string(i), type, cols, rows, offset));
+                const size_t end = offset + extents.back().bytes;
+                cursor = ((end + alignment - 1) / alignment) * alignment;
+            }
+            std::shuffle(extents.begin(), extents.end(), rng);
+            check_layout(extents, alignment);
+        }
+    }
+    CHECK(accepted + rejected == 391);
+    CHECK(accepted >= 195);
+    CHECK(rejected >= 100);
+    std::printf("  disjoint GGUF layouts: %zu accepted, %zu rejected\n", accepted, rejected);
+}
+
 static void test_synthetic_model(const fs::path& dir) {
     for (GGMLType t : {GGMLType::F32, GGMLType::Q8_0, GGMLType::Q4_0}) {
         const std::string path = (dir / (std::string("synthetic_") + type_name(t) + ".gguf")).string();
@@ -795,6 +926,7 @@ int main() {
         {"gguf_header_records", [&] { test_gguf_header_records(dir); }},
         {"gguf_identifier_bounds", [&] { test_gguf_identifier_bounds(dir); }},
         {"gguf_tensor_name_utf8", [&] { test_gguf_tensor_name_utf8(dir); }},
+        {"gguf_disjoint_tensor_extents", [&] { test_gguf_disjoint_tensor_extents(dir); }},
         {"synthetic_model", [&] { test_synthetic_model(dir); }},
         {"cuda", [&] { test_cuda(dir); }},
     };

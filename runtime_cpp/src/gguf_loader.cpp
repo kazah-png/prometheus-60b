@@ -1,5 +1,6 @@
 #include "gguf_loader.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -323,6 +324,7 @@ GGUFFile::GGUFFile(const std::string& path) : file_(std::make_unique<MappedFile>
         std::vector<int64_t> shape;
         GGMLType type;
         uint64_t offset;
+        uint64_t end = 0;  // filled only after the payload extent is checked
     };
     std::vector<Raw> raws;
     for (uint64_t i = 0; i < n_tensors; ++i) {
@@ -371,9 +373,26 @@ GGUFFile::GGUFFile(const std::string& path) : file_(std::make_unique<MappedFile>
         if (blocks > (file_->size() - start) / block_bytes)
             throw std::runtime_error(r.name + ": tensor data past end of file");
         v.nbytes = static_cast<size_t>(blocks) * block_bytes;
+        // The preceding checked remaining byte count also bounds this
+        // relative endpoint by file_->size() - data_offset_.
+        r.end = r.offset + v.nbytes;
         v.data = file_->data() + start;
         order_.push_back(r.name);
         tensors_.emplace(r.name, std::move(v));
+    }
+
+    // Distinct tensor records must describe disjoint payloads. Validate
+    // the private descriptor inventory in offset order, without changing
+    // the public header order or requiring contiguous storage. No padding
+    // byte is treated as part of a tensor's payload.
+    std::sort(raws.begin(), raws.end(), [](const Raw& a, const Raw& b) {
+        return a.offset != b.offset ? a.offset < b.offset : a.name < b.name;
+    });
+    for (size_t i = 1; i < raws.size(); ++i) {
+        const auto& previous = raws[i - 1];
+        const auto& current = raws[i];
+        if (current.offset < previous.end)
+            throw std::runtime_error("overlapping tensor data: " + previous.name + " and " + current.name);
     }
 }
 

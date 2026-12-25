@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Reject distinct GGUF tensor records with overlapping serialized payloads.
+  An offset-ordered private interval check preserves the original public
+  descriptor order, existing aligned gaps, and exact end-of-file views.
+  Independent byte-occupancy fixtures cover all four supported encodings,
+  reversed records, exact contact, nesting and partial overlap.
 - Require valid UTF-8 scalar encodings in GGUF tensor names without
   normalizing identifiers or changing string-valued metadata. Independent
   fixtures cover 1,025 accepted names and 306 malformed sequence placements,
