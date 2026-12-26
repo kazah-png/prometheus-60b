@@ -4,6 +4,8 @@
 // mmap on POSIX).  Tensor descriptors are parsed from the header and every
 // TensorView points straight into the mapping, so "loading" a 32 GiB Q4_0 model
 // costs page-table entries, not RAM; pages are faulted in on first touch.
+// Input must be a nonempty regular file with a representable mapping size.
+// The caller must keep the backing file stable for the mapping's lifetime.
 #pragma once
 
 #include <cstdint>

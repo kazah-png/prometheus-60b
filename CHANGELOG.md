@@ -7,6 +7,10 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Validate the input path and opened file before mapping GGUF bytes. Reject
+  embedded NULs, non-regular objects and unrepresentable or empty sizes;
+  POSIX opens nonblocking so an unopened FIFO cannot stall validation.
+  Independent mapping fixtures cover both ordinary and malformed paths.
 - Reject distinct GGUF tensor records with overlapping serialized payloads.
   An offset-ordered private interval check preserves the original public
   descriptor order, existing aligned gaps, and exact end-of-file views.

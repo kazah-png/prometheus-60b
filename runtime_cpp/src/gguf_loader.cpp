@@ -25,20 +25,35 @@ namespace prometheus {
 // MappedFile
 // --------------------------------------------------------------------------
 MappedFile::MappedFile(const std::string& path) : path_(path) {
+    // Both OS path APIs consume NUL-terminated strings. Do not silently
+    // map a different file than the byte string supplied by the caller.
+    if (path.find('\0') != std::string::npos)
+        throw std::runtime_error("NUL in GGUF file path");
 #if defined(_WIN32)
     HANDLE f = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (f == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path);
+    BY_HANDLE_FILE_INFORMATION info;
+    if (GetFileType(f) != FILE_TYPE_DISK || !GetFileInformationByHandle(f, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        CloseHandle(f);
+        throw std::runtime_error("not a regular file " + path);
+    }
     LARGE_INTEGER sz;
     if (!GetFileSizeEx(f, &sz)) {
         CloseHandle(f);
         throw std::runtime_error("cannot stat " + path);
     }
-    size_ = static_cast<size_t>(sz.QuadPart);
-    if (size_ == 0) {
+    if (sz.QuadPart == 0) {
         CloseHandle(f);
         throw std::runtime_error("empty file " + path);
     }
+    if (sz.QuadPart < 0 ||
+        static_cast<uint64_t>(sz.QuadPart) > std::numeric_limits<size_t>::max()) {
+        CloseHandle(f);
+        throw std::runtime_error("file size not representable " + path);
+    }
+    size_ = static_cast<size_t>(sz.QuadPart);
     HANDLE m = CreateFileMappingA(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (!m) {
         CloseHandle(f);
@@ -54,12 +69,28 @@ MappedFile::MappedFile(const std::string& path) : path_(path) {
     mapping_ = m;
     data_ = static_cast<const uint8_t*>(p);
 #else
-    fd_ = ::open(path.c_str(), O_RDONLY);
+    // A FIFO can block during a plain read-only open, before we have a
+    // chance to inspect its type. Nonblocking open has no effect on a
+    // regular-file mapping; validate the opened descriptor itself.
+    fd_ = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd_ < 0) throw std::runtime_error("cannot open " + path);
     struct stat st {};
-    if (fstat(fd_, &st) != 0 || st.st_size == 0) {
+    if (fstat(fd_, &st) != 0) {
         ::close(fd_);
-        throw std::runtime_error("cannot stat or empty file " + path);
+        throw std::runtime_error("cannot stat " + path);
+    }
+    if (!S_ISREG(st.st_mode)) {
+        ::close(fd_);
+        throw std::runtime_error("not a regular file " + path);
+    }
+    if (st.st_size == 0) {
+        ::close(fd_);
+        throw std::runtime_error("empty file " + path);
+    }
+    if (st.st_size < 0 ||
+        static_cast<std::uintmax_t>(st.st_size) > std::numeric_limits<size_t>::max()) {
+        ::close(fd_);
+        throw std::runtime_error("file size not representable " + path);
     }
     size_ = static_cast<size_t>(st.st_size);
     void* p = mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0);

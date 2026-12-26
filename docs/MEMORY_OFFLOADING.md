@@ -41,6 +41,18 @@ flowchart LR
 | host | resident set + all routed experts | Pages are faulted in on first touch. The OS page cache decides what stays in RAM. |
 | VRAM | LRU cache of routed experts | `ExpertCache`. The key is `(layer, expert)`; misses upload gate/up/down and evict least-recently-used entries until the new expert fits. |
 
+Before mapping, the loader rejects embedded NULs in the supplied path
+rather than opening a truncated prefix. It verifies the opened file's
+type (regular on POSIX, disk/non-directory on Windows) and positive,
+representable size before narrowing to the mapping length. POSIX opens
+with nonblocking semantics so a FIFO without a writer cannot block
+before the descriptor type check, and marks the descriptor close-on-exec.
+This does not make the reader a concurrent file snapshot: callers must
+keep the backing file stable while mapped. Fourteen byte-patterned
+regular files, 42 embedded-NUL aliases, a valid GGUF with an ambiguous
+path, empty/directory/missing paths and a bounded POSIX FIFO regression
+exercise this contract without trained weights.
+
 The loader validates the complete tensor extent before constructing a view:
 dimensions must be positive with a representable element count, quantized
 rows must contain whole blocks, and the aligned data start, relative offset

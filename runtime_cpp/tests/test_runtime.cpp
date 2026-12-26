@@ -18,6 +18,14 @@
 #include "moe_offload.hpp"
 #include "tensor.hpp"
 
+#if !defined(_WIN32)
+#include <cerrno>
+#include <csignal>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 using namespace prometheus;
 namespace fs = std::filesystem;
 
@@ -413,6 +421,104 @@ public:
 private:
     std::vector<uint8_t> bytes_;
 };
+
+static void test_mapped_input(const fs::path& dir) {
+    const auto root = dir / "mapped_input_validation";
+    fs::create_directories(root);
+    auto rejects = [](const std::string& path, const std::string& reason) {
+        std::string error;
+        try {
+            MappedFile file(path);
+        } catch (const std::runtime_error& ex) {
+            error = ex.what();
+        }
+        CHECK(!error.empty());
+        if (!reason.empty()) CHECK(error.find(reason) != std::string::npos);
+    };
+
+    for (size_t size : {size_t{1}, size_t{2}, size_t{7}, size_t{8}, size_t{31},
+                        size_t{32}, size_t{63}, size_t{64}, size_t{127}, size_t{255},
+                        size_t{4095}, size_t{4096}, size_t{4097}, size_t{8193}}) {
+        const auto path = root / ("file_" + std::to_string(size));
+        std::vector<uint8_t> expected(size);
+        for (size_t i = 0; i < size; ++i)
+            expected[i] = static_cast<uint8_t>(i * 43 + size);
+        {
+            std::ofstream out(path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(expected.data()),
+                      static_cast<std::streamsize>(expected.size()));
+            if (!out) throw std::runtime_error("cannot write mapping fixture");
+        }
+        {
+            MappedFile first(path.string());
+            MappedFile second(path.string());
+            CHECK(first.path() == path.string());
+            CHECK(first.size() == size);
+            CHECK(second.size() == size);
+            CHECK(std::equal(expected.begin(), expected.end(), first.data()));
+            CHECK(std::equal(expected.begin(), expected.end(), second.data()));
+            // The prefix names a real file. An embedded NUL must not
+            // silently open that prefix through the C path API.
+            for (const std::string suffix : {"", ".other", "/another"}) {
+                rejects(path.string() + '\0' + suffix, "NUL in GGUF file path");
+            }
+        }
+        CHECK(fs::remove(path));
+    }
+    const auto empty = root / "empty";
+    { std::ofstream out(empty, std::ios::binary); }
+    rejects(empty.string(), "empty file");
+    rejects((root / "missing").string(), "");
+    rejects(root.string(), "");
+    rejects(std::string(), "");
+    CHECK(fs::remove(empty));
+
+    const auto valid_header = root / "valid.gguf";
+    HeaderFixture(0, 0).write(valid_header);
+    {
+        GGUFFile valid(valid_header.string());
+        CHECK(valid.version() == 3);
+    }
+    bool rejected_path = false;
+    try {
+        GGUFFile invalid(valid_header.string() + '\0' + ".other");
+    } catch (const std::runtime_error& ex) {
+        rejected_path = std::string(ex.what()).find("NUL in GGUF file path") != std::string::npos;
+    }
+    CHECK(rejected_path);
+    CHECK(fs::remove(valid_header));
+
+#if !defined(_WIN32)
+    // An unopened FIFO previously blocked at open(O_RDONLY), before
+    // fstat could reject its type. Keep the regression bounded even on
+    // a broken implementation: only the child is given a short alarm.
+    const std::string fifo = (root / "fixture.fifo").string();
+    if (::mkfifo(fifo.c_str(), 0600) != 0)
+        throw std::runtime_error("cannot create FIFO fixture");
+    const pid_t child = ::fork();
+    if (child == 0) {
+        std::signal(SIGALRM, SIG_DFL);
+        ::alarm(3);
+        try {
+            MappedFile file(fifo);
+            ::_exit(1);
+        } catch (const std::runtime_error& ex) {
+            ::_exit(std::string(ex.what()).find("not a regular file") != std::string::npos ? 0 : 2);
+        } catch (...) {
+            ::_exit(3);
+        }
+    }
+    int status = 0;
+    pid_t waited = -1;
+    if (child > 0) {
+        do { waited = ::waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+    }
+    CHECK(child > 0 && waited == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(fs::remove(fifo));
+#endif
+    CHECK(fs::remove(root));
+}
 
 static void test_gguf_header_records(const fs::path& dir) {
     using T = GGUFValueType;
@@ -923,6 +1029,7 @@ int main() {
         {"kv_cache", test_kv_cache},
         {"lru_cache", test_lru_cache},
         {"gguf_tensor_extents", [&] { test_gguf_tensor_extents(dir); }},
+        {"mapped_input", [&] { test_mapped_input(dir); }},
         {"gguf_header_records", [&] { test_gguf_header_records(dir); }},
         {"gguf_identifier_bounds", [&] { test_gguf_identifier_bounds(dir); }},
         {"gguf_tensor_name_utf8", [&] { test_gguf_tensor_name_utf8(dir); }},
