@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import subprocess
+import struct
 import sys
 from pathlib import Path
 
@@ -133,3 +134,32 @@ def test_bad_file_is_rejected(tmp_path):
     proc = run("inspect", str(bad))
     assert proc.returncode != 0
     assert "not a GGUF file" in proc.stderr
+
+
+def test_inspect_escapes_inert_metadata_and_tensor_labels(tmp_path):
+    # Independent byte-level v3 header with no model or inference.
+    def string(value: bytes) -> bytes:
+        return struct.pack("<Q", len(value)) + value
+
+    raw = bytes(range(256))
+    name = b"fixture.\n\x1b[0m\xc3\xa9"
+    header = (
+        b"GGUF" + struct.pack("<IQQ", 3, 1, 1)
+        + string(b"fixture.bytes") + struct.pack("<I", 8) + string(raw)
+        + string(name) + struct.pack("<IQIQ", 1, 1, 0, 0)
+    )
+    path = tmp_path / "inspect.gguf"
+    path.write_bytes(header + bytes((-len(header)) % 32) + bytes(4))
+    proc = subprocess.run([str(BIN), "inspect", str(path)], capture_output=True,
+                          timeout=120, check=False)
+    assert proc.returncode == 0, proc.stderr
+    # Compare every serialized byte through a separate Python reference.
+    escaped = b'"' + b"".join(
+        b"\\" + bytes([value]) if value in (34, 92)
+        else bytes([value]) if 32 <= value < 127
+        else f"\\x{value:02X}".encode("ascii")
+        for value in raw
+    ) + b'"'
+    assert escaped in proc.stdout
+    assert b'"fixture.\\x0A\\x1B[0m\\xC3\\xA9"' in proc.stdout
+    assert all(value == 10 or value == 13 or 32 <= value < 127 for value in proc.stdout)

@@ -142,13 +142,33 @@ const std::vector<GGUFValue>& GGUFValue::as_array() const {
     if (auto p = std::get_if<std::vector<GGUFValue>>(&v)) return *p;
     throw std::runtime_error("GGUF value is not an array");
 }
+std::string quote_gguf_text(const std::string& value) {
+    // Strings are arbitrary bytes, not necessarily valid UTF-8. Keep
+    // diagnostics single-line and unambiguous without altering stored data.
+    constexpr char hex[] = "0123456789ABCDEF";
+    std::string result = "\"";
+    for (unsigned char ch : value) {
+        if (ch == '"' || ch == '\\') {
+            result += '\\';
+            result += static_cast<char>(ch);
+        } else if (ch >= 0x20 && ch <= 0x7e) {
+            result += static_cast<char>(ch);
+        } else {
+            result += "\\x";
+            result += hex[ch >> 4];
+            result += hex[ch & 15];
+        }
+    }
+    result += '"';
+    return result;
+}
 std::string GGUFValue::to_string(size_t max_items) const {
     std::ostringstream os;
     std::visit(
         [&](auto&& x) {
             using T = std::decay_t<decltype(x)>;
             if constexpr (std::is_same_v<T, std::string>) {
-                os << '"' << x << '"';
+                os << quote_gguf_text(x);
             } else if constexpr (std::is_same_v<T, std::vector<GGUFValue>>) {
                 os << '[';
                 for (size_t i = 0; i < x.size() && i < max_items; ++i) os << (i ? ", " : "") << x[i].to_string();

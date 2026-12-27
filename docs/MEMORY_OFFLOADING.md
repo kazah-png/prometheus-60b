@@ -102,6 +102,18 @@ verify acceptance of empty and nested arrays, preservation of descriptor
 order and rejection of malformed records; these checks do not certify
 weights or replace a full format validator.
 
+For human-readable `prometheus-run inspect` output, metadata strings
+(including array elements), tensor labels and the input path are quoted.
+Printable ASCII is retained except for quotes and backslashes, which
+are escaped; other encoded bytes use fixed-width `\xHH` escapes.
+Thus arbitrary string bytes, line breaks and terminal controls do not
+become literal output characters in these fields. This is diagnostic
+byte notation, not JSON or a change to the metadata, tensor lookup,
+or file mapping. The independent C++ fixture checks every byte value,
+nested strings, unchanged identifiers and distinct literal escape
+spellings. A separate CLI fixture checks the exact rendered bytes
+without loading a model or running inference.
+
 ### What runs where today
 
 | computation | device |

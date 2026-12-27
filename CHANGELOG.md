@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Make GGUF inspection labels byte-preserving and single-line in diagnostic
+  output. Quote metadata string values, tensor names and the displayed input
+  path, escape quote/backslash delimiters and encode non-printable or non-ASCII
+  bytes as fixed-width hexadecimal escapes. Stored strings and identifiers
+  remain unchanged; independent C++ and CLI fixtures cover all 256 byte values.
 - Validate the input path and opened file before mapping GGUF bytes. Reject
   embedded NULs, non-regular objects and unrepresentable or empty sizes;
   POSIX opens nonblocking so an unopened FIFO cannot stall validation.

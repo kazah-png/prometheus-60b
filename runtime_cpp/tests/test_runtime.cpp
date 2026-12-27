@@ -520,6 +520,67 @@ static void test_mapped_input(const fs::path& dir) {
     CHECK(fs::remove(root));
 }
 
+static void test_gguf_diagnostic_text(const fs::path& dir) {
+    using T = GGUFValueType;
+    std::string all_bytes;
+    std::string expected = "\"";
+    for (unsigned i = 0; i < 256; ++i) {
+        const std::string byte(1, static_cast<char>(i));
+        all_bytes += byte;
+        std::string escaped;
+        if (i == '"' || i == '\\') {
+            escaped = std::string("\\") + byte;
+        } else if (i >= 32 && i < 127) {
+            escaped = byte;
+        } else {
+            char buffer[5];
+            std::snprintf(buffer, sizeof(buffer), "\\x%02X", i);
+            escaped = buffer;
+        }
+        CHECK(quote_gguf_text(byte) == "\"" + escaped + "\"");
+        expected += escaped;
+    }
+    expected += '"';
+    CHECK(quote_gguf_text("") == "\"\"");
+    CHECK(quote_gguf_text(all_bytes) == expected);
+    CHECK(std::all_of(expected.begin(), expected.end(),
+                      [](unsigned char ch) { return ch >= 32 && ch < 127; }));
+
+    const auto path = dir / "diagnostic_text.gguf";
+    const std::string tensor_name = "fixture.\n\x1b[0m\xc3\xa9";
+    HeaderFixture h(1, 2);
+    h.metadata("fixture.bytes", T::STRING);
+    h.str(all_bytes);
+    h.metadata("fixture.nested", T::ARRAY);
+    h.array(T::ARRAY, 2);
+    h.array(T::STRING, 2);
+    h.str(all_bytes);
+    h.str("\\x41");
+    h.array(T::BOOL, 1);
+    h.put(1, 1);
+    h.tensor(tensor_name, 0);
+    h.write(path, 32, 4);
+    GGUFFile f(path.string());
+    CHECK(f.get("fixture.bytes").as_str() == all_bytes);
+    CHECK(f.get("fixture.bytes").to_string() == expected);
+    const auto& nested = f.get("fixture.nested");
+    CHECK(nested.as_array()[0].as_array()[0].as_str() == all_bytes);
+    CHECK(nested.as_array()[0].as_array()[1].as_str() == "\\x41");
+    CHECK(nested.to_string() == "[[" + expected + ", \"\\\\x41\"], [true]]");
+    CHECK(nested.to_string(1) == "[[" + expected + ", \"\\\\x41\"], ... (2 items)]");
+    CHECK(nested.to_string(0) == "[, ... (2 items)]");
+    CHECK(f.tensor_order() == std::vector<std::string>{tensor_name});
+    CHECK(f.tensor(tensor_name).name == tensor_name);
+    CHECK(quote_gguf_text(tensor_name) == "\"fixture.\\x0A\\x1B[0m\\xC3\\xA9\"");
+
+    // Distinct plain input and escape-looking input stay distinguishable.
+    for (unsigned i = 0; i < 256; ++i) {
+        char buffer[5];
+        std::snprintf(buffer, sizeof(buffer), "\\x%02X", i);
+        CHECK(quote_gguf_text(std::string(1, static_cast<char>(i))) != quote_gguf_text(buffer));
+    }
+}
+
 static void test_gguf_header_records(const fs::path& dir) {
     using T = GGUFValueType;
     const auto path = dir / "header_records.gguf";
@@ -1031,6 +1092,7 @@ int main() {
         {"gguf_tensor_extents", [&] { test_gguf_tensor_extents(dir); }},
         {"mapped_input", [&] { test_mapped_input(dir); }},
         {"gguf_header_records", [&] { test_gguf_header_records(dir); }},
+        {"gguf_diagnostic_text", [&] { test_gguf_diagnostic_text(dir); }},
         {"gguf_identifier_bounds", [&] { test_gguf_identifier_bounds(dir); }},
         {"gguf_tensor_name_utf8", [&] { test_gguf_tensor_name_utf8(dir); }},
         {"gguf_disjoint_tensor_extents", [&] { test_gguf_disjoint_tensor_extents(dir); }},

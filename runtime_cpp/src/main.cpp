@@ -126,7 +126,7 @@ int cmd_info() {
 int cmd_inspect(const Args& a) {
     if (a.pos.empty()) throw std::runtime_error("inspect: missing model path");
     GGUFFile f(a.pos[0]);
-    std::cout << "file      : " << f.path() << " (" << std::fixed << std::setprecision(2) << mib(f.file_size())
+    std::cout << "file      : " << quote_gguf_text(f.path()) << " (" << std::fixed << std::setprecision(2) << mib(f.file_size())
               << " MiB)\n";
     std::cout << "version   : " << f.version() << "  alignment=" << f.alignment() << "  data_offset=" << f.data_offset()
               << "\n";
@@ -139,7 +139,7 @@ int cmd_inspect(const Args& a) {
         if (shown++ < 24 || a.flag("all")) {
             std::ostringstream shape;
             for (size_t i = 0; i < t.shape.size(); ++i) shape << (i ? "x" : "") << t.shape[i];
-            std::cout << "  " << std::left << std::setw(36) << name << std::setw(6) << type_name(t.type)
+            std::cout << "  " << std::left << std::setw(36) << quote_gguf_text(name) << " " << std::setw(6) << type_name(t.type)
                       << std::setw(18) << shape.str() << std::right << std::setw(12) << t.nbytes << " B\n";
         }
     }

@@ -47,6 +47,9 @@ enum class GGUFValueType : uint32_t {
     BOOL = 7, STRING = 8, ARRAY = 9, UINT64 = 10, INT64 = 11, FLOAT64 = 12,
 };
 
+// Quoted, ASCII-only diagnostic rendering of arbitrary serialized bytes.
+std::string quote_gguf_text(const std::string& value);
+
 struct GGUFValue {
     GGUFValueType type = GGUFValueType::UINT32;
     std::variant<uint64_t, int64_t, double, bool, std::string, std::vector<GGUFValue>> v;
