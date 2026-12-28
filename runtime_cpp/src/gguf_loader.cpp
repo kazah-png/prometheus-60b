@@ -1,9 +1,12 @@
 #include "gguf_loader.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <limits>
+#include <locale>
 #include <sstream>
 #include <stdexcept>
 
@@ -163,7 +166,11 @@ std::string quote_gguf_text(const std::string& value) {
     return result;
 }
 std::string GGUFValue::to_string(size_t max_items) const {
+    // Diagnostic numbers must be independent of the process locale.
+    // GGUF floats are retained as doubles, so keep enough significant
+    // decimal digits to round-trip every finite stored value.
     std::ostringstream os;
+    os.imbue(std::locale::classic());
     std::visit(
         [&](auto&& x) {
             using T = std::decay_t<decltype(x)>;
@@ -174,6 +181,11 @@ std::string GGUFValue::to_string(size_t max_items) const {
                 for (size_t i = 0; i < x.size() && i < max_items; ++i) os << (i ? ", " : "") << x[i].to_string();
                 if (x.size() > max_items) os << ", ... (" << x.size() << " items)";
                 os << ']';
+            } else if constexpr (std::is_same_v<T, double>) {
+                if (std::isnan(x)) os << "nan";
+                else if (std::isinf(x)) os << (std::signbit(x) ? "-inf" : "inf");
+                else if (x == 0.0 && std::signbit(x)) os << "-0";
+                else os << std::setprecision(std::numeric_limits<double>::max_digits10) << x;
             } else if constexpr (std::is_same_v<T, bool>) {
                 os << (x ? "true" : "false");
             } else {

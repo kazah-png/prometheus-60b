@@ -59,6 +59,7 @@ struct GGUFValue {
     double as_f64() const;
     const std::string& as_str() const;
     const std::vector<GGUFValue>& as_array() const;
+    // Human-readable, locale-independent values; finite stored floats round-trip.
     std::string to_string(size_t max_items = 8) const;
 };
 

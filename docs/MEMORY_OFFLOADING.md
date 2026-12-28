@@ -114,6 +114,20 @@ nested strings, unchanged identifiers and distinct literal escape
 spellings. A separate CLI fixture checks the exact rendered bytes
 without loading a model or running inference.
 
+Numeric metadata diagnostics use the classic locale, with enough
+significant decimal digits to recover every finite stored binary64
+value exactly (binary32 inputs are already stored as binary64).
+Negative zero is written as `-0`, infinities as `inf` or `-inf`,
+and any NaN as `nan` without claiming to serialize its payload.
+Integer fields retain their full decimal extent and cannot acquire
+locale-specific grouping separators. An explicit separator follows
+every metadata key, even past the display-column width. These are
+human-readable diagnostics rather than typed JSON or a serialization
+of every floating-point bit pattern. Raw-bit seeded tests exercise
+both input precisions under a custom decimal/grouping locale;
+an inert CLI header checks long labels, adjacent finite values and
+special values.
+
 ### What runs where today
 
 | computation | device |

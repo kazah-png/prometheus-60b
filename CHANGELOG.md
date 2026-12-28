@@ -7,6 +7,12 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Preserve finite stored GGUF floating-point values in diagnostic output
+  with round-trip decimal precision and the classic numeric locale.
+  Render signed zero, infinities and NaNs explicitly, retain exact integer
+  values, and separate even long metadata keys from their displayed value.
+  Independent raw-bit and byte-level CLI fixtures do not modify any
+  metadata, model or inference behavior.
 - Make GGUF inspection labels byte-preserving and single-line in diagnostic
   output. Quote metadata string values, tensor names and the displayed input
   path, escape quote/backslash delimiters and encode non-printable or non-ASCII

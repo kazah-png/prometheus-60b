@@ -1,5 +1,7 @@
 // Unit tests for the C++ runtime (no external framework; registered with CTest).
 #include <algorithm>
+#include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -7,6 +9,7 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <locale>
 #include <random>
 #include <string>
 #include <vector>
@@ -581,6 +584,87 @@ static void test_gguf_diagnostic_text(const fs::path& dir) {
     }
 }
 
+static void test_gguf_diagnostic_numbers(const fs::path& dir) {
+    using T = GGUFValueType;
+    // Deliberately make the global locale unsuitable for a portable
+    // diagnostic: comma decimal point, grouping every three digits.
+    class GroupedNumbers : public std::numpunct<char> {
+        char do_decimal_point() const override { return ','; }
+        char do_thousands_sep() const override { return '_'; }
+        std::string do_grouping() const override { return "\3"; }
+    };
+    struct LocaleGuard {
+        std::locale prior = std::locale();
+        ~LocaleGuard() { std::locale::global(prior); }
+    } guard;
+    std::locale::global(std::locale(std::locale::classic(), new GroupedNumbers));
+    GGUFValue number;
+    auto check_roundtrip = [&](double value, T type) {
+        number.type = type;
+        number.v = value;
+        const std::string text = number.to_string();
+        if (std::isnan(value)) {
+            CHECK(text == "nan");
+        } else if (std::isinf(value)) {
+            CHECK(text == (std::signbit(value) ? "-inf" : "inf"));
+        } else {
+            double recovered = 0;
+            const auto outcome = std::from_chars(text.data(), text.data() + text.size(),
+                                                 recovered, std::chars_format::general);
+            CHECK(outcome.ec == std::errc{} && outcome.ptr == text.data() + text.size());
+            CHECK(std::bit_cast<uint64_t>(recovered) == std::bit_cast<uint64_t>(value));
+            CHECK(text.find_first_of(",_") == std::string::npos);
+            CHECK(std::bit_cast<uint64_t>(number.as_f64()) == std::bit_cast<uint64_t>(value));
+        }
+    };
+    for (double value : {0.0, -0.0, 1.0, std::nextafter(1.0, 2.0),
+                         std::nextafter(1.0, 0.0), -1234567.123456789,
+                         std::numeric_limits<double>::denorm_min(),
+                         -std::numeric_limits<double>::denorm_min(),
+                         std::numeric_limits<double>::min(),
+                         std::numeric_limits<double>::max(),
+                         -std::numeric_limits<double>::max(),
+                         std::numeric_limits<double>::infinity(),
+                         -std::numeric_limits<double>::infinity(),
+                         std::numeric_limits<double>::quiet_NaN()})
+        check_roundtrip(value, T::FLOAT64);
+    std::mt19937_64 rng(0x1515);
+    for (size_t i = 0; i < 4096; ++i) {
+        check_roundtrip(std::bit_cast<double>(rng()), T::FLOAT64);
+        check_roundtrip(static_cast<double>(std::bit_cast<float>(static_cast<uint32_t>(rng()))),
+                        T::FLOAT32);
+    }
+
+    number.type = T::UINT64;
+    number.v = std::numeric_limits<uint64_t>::max();
+    CHECK(number.to_string() == "18446744073709551615");
+    number.type = T::INT64;
+    number.v = std::numeric_limits<int64_t>::min();
+    CHECK(number.to_string() == "-9223372036854775808");
+    number.type = T::FLOAT64;
+    number.v = 1.0;
+    const auto one = number.to_string();
+    number.v = std::nextafter(1.0, 2.0);
+    CHECK(number.to_string() != one);
+
+    // Independent inert serialized numeric array. Rendering must retain
+    // all stored values and not turn grouping into extra separators.
+    HeaderFixture h(0, 1);
+    h.metadata("fixture.numbers", T::ARRAY);
+    h.array(T::FLOAT64, 5);
+    for (double value : {1.0, std::nextafter(1.0, 2.0), -0.0,
+                         std::numeric_limits<double>::infinity(),
+                         std::numeric_limits<double>::quiet_NaN()})
+        h.put(std::bit_cast<uint64_t>(value), 8);
+    const auto path = dir / "diagnostic_numbers.gguf";
+    h.write(path);
+    GGUFFile file(path.string());
+    const auto& array = file.get("fixture.numbers");
+    CHECK(array.to_string() == "[1, 1.0000000000000002, -0, inf, nan]");
+    CHECK(std::bit_cast<uint64_t>(array.as_array()[1].as_f64()) == 0x3ff0000000000001ULL);
+    CHECK(std::bit_cast<uint64_t>(array.as_array()[2].as_f64()) == 0x8000000000000000ULL);
+}
+
 static void test_gguf_header_records(const fs::path& dir) {
     using T = GGUFValueType;
     const auto path = dir / "header_records.gguf";
@@ -1093,6 +1177,7 @@ int main() {
         {"mapped_input", [&] { test_mapped_input(dir); }},
         {"gguf_header_records", [&] { test_gguf_header_records(dir); }},
         {"gguf_diagnostic_text", [&] { test_gguf_diagnostic_text(dir); }},
+        {"gguf_diagnostic_numbers", [&] { test_gguf_diagnostic_numbers(dir); }},
         {"gguf_identifier_bounds", [&] { test_gguf_identifier_bounds(dir); }},
         {"gguf_tensor_name_utf8", [&] { test_gguf_tensor_name_utf8(dir); }},
         {"gguf_disjoint_tensor_extents", [&] { test_gguf_disjoint_tensor_extents(dir); }},

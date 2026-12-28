@@ -131,7 +131,7 @@ int cmd_inspect(const Args& a) {
     std::cout << "version   : " << f.version() << "  alignment=" << f.alignment() << "  data_offset=" << f.data_offset()
               << "\n";
     std::cout << "metadata  : " << f.metadata().size() << " keys\n";
-    for (auto& [k, v] : f.metadata()) std::cout << "  " << std::left << std::setw(48) << k << v.to_string() << "\n";
+    for (auto& [k, v] : f.metadata()) std::cout << "  " << std::left << std::setw(48) << k << " " << v.to_string() << "\n";
     std::cout << "tensors   : " << f.tensors().size() << "\n";
     size_t shown = 0;
     for (auto& name : f.tensor_order()) {

@@ -163,3 +163,39 @@ def test_inspect_escapes_inert_metadata_and_tensor_labels(tmp_path):
     assert escaped in proc.stdout
     assert b'"fixture.\\x0A\\x1B[0m\\xC3\\xA9"' in proc.stdout
     assert all(value == 10 or value == 13 or 32 <= value < 127 for value in proc.stdout)
+
+
+def test_inspect_preserves_numeric_diagnostics_and_long_keys(tmp_path):
+    def string(value: bytes) -> bytes:
+        return struct.pack("<Q", len(value)) + value
+
+    key = b"fixture." + b"long" * 24
+    records = [
+        (key, 12, struct.pack("<Q", 0x3FF0000000000001)),
+        (b"fixture.negativezero", 12, struct.pack("<Q", 0x8000000000000000)),
+        (b"fixture.subnormal", 12, struct.pack("<Q", 1)),
+        (b"fixture.float32", 6, struct.pack("<I", 0x3F800001)),
+        (b"fixture.uintmax", 10, struct.pack("<Q", (1 << 64)-1)),
+        (b"fixture.array", 9, struct.pack("<IQ3Q", 12, 3,
+                                           0x7FF0000000000000,
+                                           0xFFF0000000000000,
+                                           0x7FF8000000000000)),
+    ]
+    header = b"GGUF" + struct.pack("<IQQ", 3, 0, len(records))
+    header += b"".join(string(name) + struct.pack("<I", kind) + payload
+                       for name, kind, payload in records)
+    path = tmp_path / "numbers.gguf"
+    path.write_bytes(header + bytes((-len(header)) % 32))
+    proc = subprocess.run([str(BIN), "inspect", str(path)], capture_output=True,
+                          timeout=120, check=False)
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.splitlines()
+    def field(name):
+        line, = [line for line in lines if line.startswith(b"  " + name + b" ")]
+        return line[len(name)+2:].strip()
+    assert field(key) == b"1.0000000000000002"
+    assert struct.pack("<d", float(field(b"fixture.subnormal"))) == struct.pack("<Q", 1)
+    assert field(b"fixture.negativezero") == b"-0"
+    assert struct.pack("<f", float(field(b"fixture.float32"))) == struct.pack("<I", 0x3F800001)
+    assert field(b"fixture.uintmax") == b"18446744073709551615"
+    assert field(b"fixture.array") == b"[inf, -inf, nan]"
