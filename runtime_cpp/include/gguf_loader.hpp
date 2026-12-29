@@ -60,6 +60,8 @@ struct GGUFValue {
     const std::string& as_str() const;
     const std::vector<GGUFValue>& as_array() const;
     // Human-readable, locale-independent values; finite stored floats round-trip.
+    // max_items bounds displayed children of each array, at every depth.
+    // An omission marker reports the array's full size, not a byte budget.
     std::string to_string(size_t max_items = 8) const;
 };
 

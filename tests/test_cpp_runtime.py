@@ -199,3 +199,36 @@ def test_inspect_preserves_numeric_diagnostics_and_long_keys(tmp_path):
     assert struct.pack("<f", float(field(b"fixture.float32"))) == struct.pack("<I", 0x3F800001)
     assert field(b"fixture.uintmax") == b"18446744073709551615"
     assert field(b"fixture.array") == b"[inf, -inf, nan]"
+
+
+def test_inspect_bounds_each_nested_array(tmp_path):
+    # Independent inert header; report the first eight children at both
+    # levels without reading or executing a model.
+    key = b"fixture.nested"
+    arrays = [list(range(i * 100, i * 100 + (0 if i == 0 else i + 8)))
+              for i in range(10)]
+    header = (b"GGUF" + struct.pack("<IQQ", 3, 0, 1)
+              + struct.pack("<Q", len(key)) + key
+              + struct.pack("<IIQ", 9, 9, len(arrays)))
+    for row in arrays:
+        header += struct.pack("<IQ", 10, len(row))
+        header += b"".join(struct.pack("<Q", item) for item in row)
+    path = tmp_path / "nested.gguf"
+    payload = header + bytes((-len(header)) % 32)
+    path.write_bytes(payload)
+    proc = subprocess.run([str(BIN), "inspect", str(path)], capture_output=True,
+                          timeout=120, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+    def displayed(seq, items):
+        fields = [str(x) for x in seq[:items]]
+        if len(seq) > items:
+            fields.append(f"... ({len(seq)} items)")
+        return "[" + ", ".join(fields) + "]"
+
+    expected = "[" + ", ".join(displayed(row, 8) for row in arrays[:8])
+    expected += f", ... ({len(arrays)} items)]"
+    line, = [line for line in proc.stdout.splitlines()
+             if line.startswith(b"  " + key + b" ")]
+    assert line[len(key)+2:].strip() == expected.encode("ascii")
+    assert path.read_bytes() == payload

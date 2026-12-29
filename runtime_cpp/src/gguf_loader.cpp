@@ -171,28 +171,38 @@ std::string GGUFValue::to_string(size_t max_items) const {
     // decimal digits to round-trip every finite stored value.
     std::ostringstream os;
     os.imbue(std::locale::classic());
-    std::visit(
-        [&](auto&& x) {
-            using T = std::decay_t<decltype(x)>;
-            if constexpr (std::is_same_v<T, std::string>) {
-                os << quote_gguf_text(x);
-            } else if constexpr (std::is_same_v<T, std::vector<GGUFValue>>) {
-                os << '[';
-                for (size_t i = 0; i < x.size() && i < max_items; ++i) os << (i ? ", " : "") << x[i].to_string();
-                if (x.size() > max_items) os << ", ... (" << x.size() << " items)";
-                os << ']';
-            } else if constexpr (std::is_same_v<T, double>) {
-                if (std::isnan(x)) os << "nan";
-                else if (std::isinf(x)) os << (std::signbit(x) ? "-inf" : "inf");
-                else if (x == 0.0 && std::signbit(x)) os << "-0";
-                else os << std::setprecision(std::numeric_limits<double>::max_digits10) << x;
-            } else if constexpr (std::is_same_v<T, bool>) {
-                os << (x ? "true" : "false");
-            } else {
-                os << x;
-            }
-        },
-        v);
+    const auto render = [&](const auto& self, const GGUFValue& value) -> void {
+        std::visit(
+            [&](auto&& x) {
+                using T = std::decay_t<decltype(x)>;
+                if constexpr (std::is_same_v<T, std::string>) {
+                    os << quote_gguf_text(x);
+                } else if constexpr (std::is_same_v<T, std::vector<GGUFValue>>) {
+                    os << '[';
+                    const size_t shown = std::min(x.size(), max_items);
+                    for (size_t i = 0; i < shown; ++i) {
+                        if (i) os << ", ";
+                        self(self, x[i]);
+                    }
+                    if (shown != x.size()) {
+                        if (shown) os << ", ";
+                        os << "... (" << x.size() << " items)";
+                    }
+                    os << ']';
+                } else if constexpr (std::is_same_v<T, double>) {
+                    if (std::isnan(x)) os << "nan";
+                    else if (std::isinf(x)) os << (std::signbit(x) ? "-inf" : "inf");
+                    else if (x == 0.0 && std::signbit(x)) os << "-0";
+                    else os << std::setprecision(std::numeric_limits<double>::max_digits10) << x;
+                } else if constexpr (std::is_same_v<T, bool>) {
+                    os << (x ? "true" : "false");
+                } else {
+                    os << x;
+                }
+            },
+            value.v);
+    };
+    render(render, *this);
     return os.str();
 }
 

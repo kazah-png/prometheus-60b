@@ -114,6 +114,13 @@ nested strings, unchanged identifiers and distinct literal escape
 spellings. A separate CLI fixture checks the exact rendered bytes
 without loading a model or running inference.
 
+Array diagnostics show at most eight immediate elements by default at
+each level. The C++ `GGUFValue::to_string(max_items)` overload applies
+the same caller-selected limit to every displayed nested array; zero
+shows only the full-size omission marker for a nonempty array. Empty
+arrays remain `[]`. This is a per-array presentation limit, not a byte
+budget or a restriction on parsed values.
+
 Numeric metadata diagnostics use the classic locale, with enough
 significant decimal digits to recover every finite stored binary64
 value exactly (binary32 inputs are already stored as binary64).

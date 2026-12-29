@@ -570,8 +570,8 @@ static void test_gguf_diagnostic_text(const fs::path& dir) {
     CHECK(nested.as_array()[0].as_array()[0].as_str() == all_bytes);
     CHECK(nested.as_array()[0].as_array()[1].as_str() == "\\x41");
     CHECK(nested.to_string() == "[[" + expected + ", \"\\\\x41\"], [true]]");
-    CHECK(nested.to_string(1) == "[[" + expected + ", \"\\\\x41\"], ... (2 items)]");
-    CHECK(nested.to_string(0) == "[, ... (2 items)]");
+    CHECK(nested.to_string(1) == "[[" + expected + ", ... (2 items)], ... (2 items)]");
+    CHECK(nested.to_string(0) == "[... (2 items)]");
     CHECK(f.tensor_order() == std::vector<std::string>{tensor_name});
     CHECK(f.tensor(tensor_name).name == tensor_name);
     CHECK(quote_gguf_text(tensor_name) == "\"fixture.\\x0A\\x1B[0m\\xC3\\xA9\"");
@@ -663,6 +663,76 @@ static void test_gguf_diagnostic_numbers(const fs::path& dir) {
     CHECK(array.to_string() == "[1, 1.0000000000000002, -0, inf, nan]");
     CHECK(std::bit_cast<uint64_t>(array.as_array()[1].as_f64()) == 0x3ff0000000000001ULL);
     CHECK(std::bit_cast<uint64_t>(array.as_array()[2].as_f64()) == 0x8000000000000000ULL);
+}
+
+static void test_gguf_diagnostic_array_limits(const fs::path& dir) {
+    using T = GGUFValueType;
+    // Each serialized outer array contains arrays of independently
+    // generated integer sequences, including empty and long children.
+    HeaderFixture h(0, 1);
+    h.metadata("fixture.arrays", T::ARRAY);
+    constexpr size_t outer = 13;
+    h.array(T::ARRAY, outer);
+    std::vector<std::vector<uint64_t>> ledger;
+    for (size_t i = 0; i < outer; ++i) {
+        const size_t count = (i * 11) % 17;
+        h.array(T::UINT64, count);
+        ledger.emplace_back();
+        for (size_t j = 0; j < count; ++j) {
+            uint64_t value = uint64_t(i) * 100 + j;
+            ledger.back().push_back(value);
+            h.put(value, 8);
+        }
+    }
+    const auto path = dir / "diagnostic_array_limits.gguf";
+    h.write(path);
+    GGUFFile file(path.string());
+    const auto& array = file.get("fixture.arrays");
+    auto reference = [&](size_t limit) {
+        std::vector<std::string> rows;
+        auto join = [](const std::vector<std::string>& parts) {
+            std::string result = "[";
+            for (const auto& item : parts) {
+                if (result.size() != 1) result += ", ";
+                result += item;
+            }
+            return result + "]";
+        };
+        auto marker = [](size_t count) {
+            return "... (" + std::to_string(count) + " items)";
+        };
+        for (size_t i = 0; i < outer && i < limit; ++i) {
+            std::vector<std::string> fields;
+            for (size_t j = 0; j < ledger[i].size() && j < limit; ++j)
+                fields.push_back(std::to_string(ledger[i][j]));
+            if (ledger[i].size() > limit) fields.push_back(marker(ledger[i].size()));
+            rows.push_back(join(fields));
+        }
+        if (outer > limit) rows.push_back(marker(outer));
+        return join(rows);
+    };
+    for (size_t limit = 0; limit <= 20; ++limit)
+        CHECK(array.to_string(limit) == reference(limit));
+    CHECK(array.to_string() == reference(8));
+    CHECK(array.to_string(std::numeric_limits<size_t>::max()) == reference(20));
+    CHECK(array.as_array().size() == outer);
+    for (size_t i = 0; i < outer; ++i) {
+        const auto& values = array.as_array()[i].as_array();
+        CHECK(values.size() == ledger[i].size());
+        for (size_t j = 0; j < values.size(); ++j)
+            CHECK(values[j].as_u64() == ledger[i][j]);
+    }
+    // A caller-built third level, with zero and one limits, demonstrates
+    // that the selected bound reaches grandchildren rather than reverting
+    // to the default. Scalar rendering is independent of the array limit.
+    GGUFValue wrapper;
+    wrapper.type = T::ARRAY;
+    wrapper.v = std::vector<GGUFValue>{array, array};
+    CHECK(wrapper.to_string(0) == "[... (2 items)]");
+    CHECK(wrapper.to_string(1) == "[" + reference(1) + ", ... (2 items)]");
+    CHECK(wrapper.to_string(20) == "[" + reference(20) + ", " + reference(20) + "]");
+    CHECK(array.as_array()[0].to_string(0) == "[]");
+    CHECK(array.as_array()[1].as_array()[0].to_string(0) == "100");
 }
 
 static void test_gguf_header_records(const fs::path& dir) {
@@ -1178,6 +1248,7 @@ int main() {
         {"gguf_header_records", [&] { test_gguf_header_records(dir); }},
         {"gguf_diagnostic_text", [&] { test_gguf_diagnostic_text(dir); }},
         {"gguf_diagnostic_numbers", [&] { test_gguf_diagnostic_numbers(dir); }},
+        {"gguf_diagnostic_array_limits", [&] { test_gguf_diagnostic_array_limits(dir); }},
         {"gguf_identifier_bounds", [&] { test_gguf_identifier_bounds(dir); }},
         {"gguf_tensor_name_utf8", [&] { test_gguf_tensor_name_utf8(dir); }},
         {"gguf_disjoint_tensor_extents", [&] { test_gguf_disjoint_tensor_extents(dir); }},

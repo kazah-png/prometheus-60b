@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Apply an explicit GGUF diagnostic array display limit at every nesting
+  level rather than falling back to the default inside child arrays.
+  Render zero-limit nonempty arrays without a leading separator and
+  preserve empty arrays and all stored values. Independent serialized
+  fixtures verify nested bounds and unchanged bytes.
 - Preserve finite stored GGUF floating-point values in diagnostic output
   with round-trip decimal precision and the classic numeric locale.
   Render signed zero, infinities and NaNs explicitly, retain exact integer
