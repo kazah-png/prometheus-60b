@@ -1,7 +1,7 @@
 // prometheus-run: CLI for the PROMETHEUS hybrid CPU/GPU MoE runtime.
 //
 //   prometheus-run info
-//   prometheus-run inspect  model.gguf [--vram-mb 8192] [--ctx 32768]
+//   prometheus-run inspect  model.gguf [--header-only] [--vram-mb 8192] [--ctx 32768]
 //   prometheus-run forward  model.gguf --tokens 1,2,3 [--kv f32|q8_0] [--exact] [--expert-cache-mb N] [--json]
 //   prometheus-run generate model.gguf --tokens 1,2,3 --n 16
 //   prometheus-run selftest [--dir DIR]
@@ -145,6 +145,12 @@ int cmd_inspect(const Args& a) {
     }
     if (shown > 24 && !a.flag("all")) std::cout << "  ... (" << shown - 24 << " more, use --all)\n";
     for (auto& [ty, b] : f.bytes_by_type()) std::cout << "  bytes[" << ty << "] = " << b << "\n";
+    // Container inspection can succeed without claiming that the contents
+    // are a complete model. All GGUFFile validation above still applies.
+    if (a.flag("header-only")) {
+        std::cout << "header-only: model-specific checks not run\n";
+        return 0;
+    }
     if (f.get_str("general.architecture", "") == "prometheus") {
         const HParams hp = HParams::from_gguf(f);
         std::cout << "hparams   : " << hp.summary() << "\n";
@@ -375,7 +381,7 @@ int cmd_bench_cuda(const Args& a) {
 
 void usage() {
     std::cout << "usage: prometheus-run <info|inspect|forward|generate|selftest|bench-kernels|bench> [args]\n"
-                 "  inspect  model.gguf [--vram-mb N] [--ctx N] [--all]\n"
+                 "  inspect  model.gguf [--header-only] [--vram-mb N] [--ctx N] [--all]\n"
                  "  forward  model.gguf --tokens 1,2,3 [--kv f32|q8_0] [--exact] [--expert-cache-mb N] [--json]\n"
                  "  generate model.gguf --tokens 1,2,3 --n 16\n"
                  "  selftest [--dir DIR]\n"

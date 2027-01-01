@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Add `inspect --header-only` for validated GGUF container diagnostics
+  without model-specific parameter parsing or residency planning. Keep
+  tensor row limits, byte totals and all existing container checks;
+  explicitly label the omitted model-specific checks.
+
 ### Fixed
 - Apply an explicit GGUF diagnostic array display limit at every nesting
   level rather than falling back to the default inside child arrays.

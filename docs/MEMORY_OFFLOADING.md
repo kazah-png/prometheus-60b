@@ -102,6 +102,17 @@ verify acceptance of empty and nested arrays, preservation of descriptor
 order and rejection of malformed records; these checks do not certify
 weights or replace a full format validator.
 
+Use `prometheus-run inspect file.gguf --header-only` to report the
+validated container metadata, tensor descriptors and byte totals without
+interpreting the model-specific hyperparameters or calculating a residency
+plan. This is useful for examining independently constructed headers and
+incomplete metadata: the ordinary GGUF structural checks are unchanged,
+including payload extents. The mode still respects the usual 24-row tensor
+display limit and `--all`; it explicitly prints that model-specific checks
+were not run. It is not a model validity certificate. Ordinary inspection
+without the flag retains its existing behavior, including the Prometheus
+residency report when its architecture is declared.
+
 For human-readable `prometheus-run inspect` output, metadata strings
 (including array elements), tensor labels and the input path are quoted.
 Printable ASCII is retained except for quotes and backslashes, which

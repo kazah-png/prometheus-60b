@@ -232,3 +232,73 @@ def test_inspect_bounds_each_nested_array(tmp_path):
              if line.startswith(b"  " + key + b" ")]
     assert line[len(key)+2:].strip() == expected.encode("ascii")
     assert path.read_bytes() == payload
+
+
+def _inert_header_only_fixture(architecture: bytes, *, tensors: int = 26) -> bytes:
+    def string(value: bytes) -> bytes:
+        return struct.pack("<Q", len(value)) + value
+
+    header = (b"GGUF" + struct.pack("<IQQ", 3, tensors, 2)
+              + string(b"general.architecture") + struct.pack("<I", 8)
+              + string(architecture)
+              + string(b"fixture.count") + struct.pack("<II", 4, tensors))
+    # Independent one-float tensor records, in descending descriptor order
+    # with ascending aligned offsets and explicit padding gaps.
+    for i in range(tensors):
+        header += string(f"fixture.{tensors - i - 1:02d}".encode())
+        header += struct.pack("<IQIQ", 1, 1, 0, i * 32)
+    payload = bytes((tensors - 1) * 32 + 4) if tensors else b""
+    return header + bytes((-len(header)) % 32) + payload
+
+
+@pytest.mark.parametrize("all_rows", [False, True])
+def test_inspect_header_only_reports_incomplete_model(tmp_path, all_rows):
+    path = tmp_path / "header_only.gguf"
+    original = _inert_header_only_fixture(b"prometheus")
+    path.write_bytes(original)
+    flags = ["--all"] if all_rows else []
+    ordinary = run("inspect", str(path), *flags)
+    assert ordinary.returncode != 0
+    assert "GGUF is missing required prometheus.* hyper-parameters" in ordinary.stderr
+    report = run("inspect", str(path), "--header-only", *flags)
+    assert report.returncode == 0, report.stderr
+    assert report.stdout == ordinary.stdout + "header-only: model-specific checks not run\n"
+    assert "hparams   :" not in report.stdout
+    assert "residency (" not in report.stdout
+    assert "bytes[F32] = 104" in report.stdout
+    lines = [line for line in report.stdout.splitlines() if line.startswith('  "fixture.')]
+    assert len(lines) == (26 if all_rows else 24)
+    assert lines[0].startswith('  "fixture.25"')
+    assert lines[-1].startswith('  "fixture.00"' if all_rows else '  "fixture.02"')
+    assert ("2 more, use --all" in report.stdout) == (not all_rows)
+    assert path.read_bytes() == original
+
+
+def test_inspect_header_only_preserves_other_architecture_report(tmp_path):
+    path = tmp_path / "other.gguf"
+    original = _inert_header_only_fixture(b"other", tensors=0)
+    path.write_bytes(original)
+    ordinary = run("inspect", str(path))
+    report = run("inspect", str(path), "--header-only")
+    assert ordinary.returncode == report.returncode == 0
+    assert report.stdout == ordinary.stdout + "header-only: model-specific checks not run\n"
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("corruption", ["magic", "extent", "trailing_header"])
+def test_inspect_header_only_still_rejects_bad_container(tmp_path, corruption):
+    path = tmp_path / "bad_header.gguf"
+    original = _inert_header_only_fixture(b"prometheus")
+    if corruption == "magic":
+        original = b"NOPE" + original[4:]
+    elif corruption == "extent":
+        original = original[:-1]
+    else:
+        original = original[:30]
+    path.write_bytes(original)
+    ordinary = run("inspect", str(path))
+    report = run("inspect", str(path), "--header-only")
+    assert report.returncode == ordinary.returncode != 0
+    assert report.stderr == ordinary.stderr
+    assert report.stdout == ordinary.stdout == ""
+    assert path.read_bytes() == original
