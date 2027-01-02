@@ -113,6 +113,22 @@ were not run. It is not a model validity certificate. Ordinary inspection
 without the flag retains its existing behavior, including the Prometheus
 residency report when its architecture is declared.
 
+For a compact machine-readable diagnostic, use
+`prometheus-run inspect file.gguf --header-only --summary-json`.
+The single JSON object (schema 1) records the container version,
+alignment, exact file byte size and data offset, metadata and tensor
+counts, exact aggregate tensor bytes and bytes by the admitted data
+types. `unassigned_data_bytes` is the part of the serialized data
+region not covered by the validated nonoverlapping tensor extents
+(including alignment gaps and any trailing bytes). It is not a
+claim that those bytes are empty or safe to remove. The summary
+intentionally excludes paths, metadata keys/values, tensor identifiers,
+individual descriptors and payload contents; `model_specific_checks`
+is false. The underlying reader still validates the entire container
+before printing anything. Incompatible `--all`, `--ctx` and
+`--vram-mb` options or absence of `--header-only` fail without
+a JSON object. The existing text inspection behavior is unchanged.
+
 For human-readable `prometheus-run inspect` output, metadata strings
 (including array elements), tensor labels and the input path are quoted.
 Printable ASCII is retained except for quotes and backslashes, which

@@ -302,3 +302,82 @@ def test_inspect_header_only_still_rejects_bad_container(tmp_path, corruption):
     assert report.stderr == ordinary.stderr
     assert report.stdout == ordinary.stdout == ""
     assert path.read_bytes() == original
+
+
+def test_inspect_summary_json_exact_mixed_container(tmp_path):
+    def string(value: bytes) -> bytes:
+        return struct.pack("<Q", len(value)) + value
+
+    metadata = b"fixture.nonpublic_label"
+    # All four supported encodings, independently serialized in non-offset
+    # order; explicit holes and trailing data beyond the final extent.
+    rows = [(b"hidden.q8", 32, 8, 96), (b"hidden.f32", 3, 0, 0),
+            (b"hidden.q4", 32, 2, 64), (b"hidden.f16", 5, 1, 32)]
+    header = (b"GGUF" + struct.pack("<IQQ", 3, len(rows), 1)
+              + string(metadata) + struct.pack("<I", 8) + string(b"opaque\x00\n\xff"))
+    for name, width, ty, offset in rows:
+        header += string(name) + struct.pack("<IQIQ", 1, width, ty, offset)
+    data_offset = len(header) + (-len(header)) % 32
+    data = bytes(range(137))
+    original = header + bytes(data_offset - len(header)) + data
+    path = tmp_path / "nonpublic-file.gguf"
+    path.write_bytes(original)
+    report = run("inspect", str(path), "--header-only", "--summary-json")
+    assert report.returncode == 0, report.stderr
+    assert report.stderr == ""
+    expected = {"schema": 1, "version": 3, "alignment": 32, "file_bytes": len(original),
+                "data_offset": data_offset, "metadata_count": 1, "tensor_count": 4,
+                "tensor_bytes": 74, "unassigned_data_bytes": 63,
+                "bytes_by_type": {"F16": 10, "F32": 12, "Q4_0": 18, "Q8_0": 34},
+                "model_specific_checks": False}
+    assert json.loads(report.stdout) == expected
+    assert report.stdout == json.dumps(expected, separators=(",", ":")) + "\n"
+    assert "hidden" not in report.stdout and "nonpublic" not in report.stdout
+    assert "opaque" not in report.stdout
+    ordinary = run("inspect", str(path), "--header-only")
+    assert ordinary.returncode == 0 and "hidden.q8" in ordinary.stdout
+    assert path.read_bytes() == original
+
+
+def test_inspect_summary_json_empty_and_incomplete_containers(tmp_path):
+    for tensors in (0, 1, 26):
+        path = tmp_path / f"case-{tensors}.gguf"
+        content = _inert_header_only_fixture(b"prometheus", tensors=tensors)
+        path.write_bytes(content)
+        report = run("inspect", str(path), "--header-only", "--summary-json")
+        assert report.returncode == 0, report.stderr
+        typed = json.loads(report.stdout)
+        assert typed["metadata_count"] == 2 and typed["tensor_count"] == tensors
+        assert typed["tensor_bytes"] == 4 * tensors
+        assert typed["unassigned_data_bytes"] == ((tensors - 1) * 28 if tensors else 0)
+        assert typed["bytes_by_type"] == ({"F32": 4 * tensors} if tensors else {})
+        assert typed["model_specific_checks"] is False
+        assert typed["file_bytes"] == len(content)
+        assert path.read_bytes() == content
+
+
+@pytest.mark.parametrize("flags", [[], ["--header-only", "--all"],
+                                  ["--header-only", "--vram-mb", "8"],
+                                  ["--header-only", "--ctx", "16"]])
+def test_inspect_summary_json_conflicting_options(tmp_path, flags):
+    path = tmp_path / "inert.gguf"
+    path.write_bytes(_inert_header_only_fixture(b"other", tensors=0))
+    report = run("inspect", str(path), "--summary-json", *flags)
+    assert report.returncode != 0
+    assert report.stdout == ""
+    assert "--summary-json requires --header-only" in report.stderr
+
+
+@pytest.mark.parametrize("corruption", ["magic", "extent", "trailing_header"])
+def test_inspect_summary_json_rejects_bad_container_without_stdout(tmp_path, corruption):
+    content = _inert_header_only_fixture(b"prometheus")
+    content = {"magic": b"NOPE" + content[4:], "extent": content[:-1],
+               "trailing_header": content[:30]}[corruption]
+    path = tmp_path / "bad.gguf"
+    path.write_bytes(content)
+    report = run("inspect", str(path), "--header-only", "--summary-json")
+    ordinary = run("inspect", str(path), "--header-only")
+    assert report.returncode == ordinary.returncode != 0
+    assert report.stdout == ordinary.stdout == ""
+    assert report.stderr == ordinary.stderr
+    assert path.read_bytes() == content

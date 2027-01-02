@@ -1,7 +1,7 @@
 // prometheus-run: CLI for the PROMETHEUS hybrid CPU/GPU MoE runtime.
 //
 //   prometheus-run info
-//   prometheus-run inspect  model.gguf [--header-only] [--vram-mb 8192] [--ctx 32768]
+//   prometheus-run inspect  model.gguf [--header-only [--summary-json]] [--vram-mb 8192] [--ctx 32768]
 //   prometheus-run forward  model.gguf --tokens 1,2,3 [--kv f32|q8_0] [--exact] [--expert-cache-mb N] [--json]
 //   prometheus-run generate model.gguf --tokens 1,2,3 --n 16
 //   prometheus-run selftest [--dir DIR]
@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <locale>
 #include <map>
 #include <random>
 #include <sstream>
@@ -123,9 +124,48 @@ int cmd_info() {
     return 0;
 }
 
+// A small diagnostic of an already validated container. Do not emit
+// its path, metadata values, tensor names or individual descriptors.
+int print_container_summary(const GGUFFile& f) {
+    const auto by_type = f.bytes_by_type();
+    const size_t data_bytes = f.file_size() - f.data_offset();
+    size_t tensor_bytes = 0;
+    for (const auto& [_, bytes] : by_type) {
+        if (bytes > data_bytes - tensor_bytes)
+            throw std::runtime_error("container summary exceeds data extent");
+        tensor_bytes += bytes;
+    }
+    std::ostringstream report;
+    report.imbue(std::locale::classic());
+    report << "{\"schema\":1,\"version\":" << f.version()
+           << ",\"alignment\":" << f.alignment()
+           << ",\"file_bytes\":" << f.file_size()
+           << ",\"data_offset\":" << f.data_offset()
+           << ",\"metadata_count\":" << f.metadata().size()
+           << ",\"tensor_count\":" << f.tensors().size()
+           << ",\"tensor_bytes\":" << tensor_bytes
+           << ",\"unassigned_data_bytes\":" << data_bytes - tensor_bytes
+           << ",\"bytes_by_type\":{";
+    bool first = true;
+    for (const auto& [type, bytes] : by_type) {
+        // These are static names of the four admitted types, never
+        // identifiers or text from the input.
+        if (!first) report << ",";
+        report << "\"" << type << "\":" << bytes;
+        first = false;
+    }
+    report << "},\"model_specific_checks\":false}\n";
+    std::cout << report.str();
+    return 0;
+}
+
 int cmd_inspect(const Args& a) {
     if (a.pos.empty()) throw std::runtime_error("inspect: missing model path");
+    if (a.flag("summary-json") &&
+        (!a.flag("header-only") || a.flag("all") || a.flag("vram-mb") || a.flag("ctx")))
+        throw std::runtime_error("--summary-json requires --header-only without --all, --vram-mb or --ctx");
     GGUFFile f(a.pos[0]);
+    if (a.flag("summary-json")) return print_container_summary(f);
     std::cout << "file      : " << quote_gguf_text(f.path()) << " (" << std::fixed << std::setprecision(2) << mib(f.file_size())
               << " MiB)\n";
     std::cout << "version   : " << f.version() << "  alignment=" << f.alignment() << "  data_offset=" << f.data_offset()
@@ -381,7 +421,7 @@ int cmd_bench_cuda(const Args& a) {
 
 void usage() {
     std::cout << "usage: prometheus-run <info|inspect|forward|generate|selftest|bench-kernels|bench> [args]\n"
-                 "  inspect  model.gguf [--header-only] [--vram-mb N] [--ctx N] [--all]\n"
+                 "  inspect  model.gguf [--header-only [--summary-json]] [--vram-mb N] [--ctx N] [--all]\n"
                  "  forward  model.gguf --tokens 1,2,3 [--kv f32|q8_0] [--exact] [--expert-cache-mb N] [--json]\n"
                  "  generate model.gguf --tokens 1,2,3 --n 16\n"
                  "  selftest [--dir DIR]\n"

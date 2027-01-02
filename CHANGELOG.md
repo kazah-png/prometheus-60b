@@ -7,6 +7,13 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Add `inspect --header-only --summary-json` for one locale-independent
+  schema-1 aggregate container inventory: exact serialized sizes, counts,
+  byte totals by admitted type and unassigned data-region bytes. Omit
+  path, metadata text, tensor names/descriptors and payloads; report only
+  after the existing full structural validation. Reject conflicting
+  options without emitting a partial report. No model-specific checks,
+  inference, container parsing or residency calculation changed.
 - Add `inspect --header-only` for validated GGUF container diagnostics
   without model-specific parameter parsing or residency planning. Keep
   tensor row limits, byte totals and all existing container checks;
